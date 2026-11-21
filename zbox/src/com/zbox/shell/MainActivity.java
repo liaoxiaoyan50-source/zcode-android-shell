@@ -32,8 +32,10 @@ import java.net.URL;
  */
 public class MainActivity extends Activity {
     static final String TAG = "ZBox";
-    static final int BRIDGE_PORT = 32123;
-    static final String WORKSPACE_SRC = "/storage/emulated/0/Zcode";
+    /** 端口等取 assets/zbox.conf，避免 4 处各自写死导致静默失配 */
+    int BRIDGE_PORT = 32123;
+    int ZSERVER_PORT = 3030;
+    String WORKSPACE_SRC = "/storage/emulated/0/Zcode";
     /** 单个 su 脚本的执行上限，超时即销毁进程 */
     static final long SU_TIMEOUT_MS = 300_000L;
 
@@ -48,6 +50,7 @@ public class MainActivity extends Activity {
         filesDir = getFilesDir();
         rootfsDir = new File(filesDir, "rootfs");
         ui = new Handler(Looper.getMainLooper());
+        loadConfig();
 
         root = new FrameLayout(this);
         root.setBackgroundColor(0xFF101418);
@@ -134,6 +137,27 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** 读取 assets/zbox.conf 的 KEY=VALUE 配置（缺项保留默认值） */
+    void loadConfig() {
+        try {
+            for (String line : readAsset("zbox.conf").split("\n")) {
+                String t = line.trim();
+                if (t.isEmpty() || t.startsWith("#")) continue;
+                int eq = t.indexOf('=');
+                if (eq <= 0) continue;
+                String k = t.substring(0, eq).trim(), v = t.substring(eq + 1).trim();
+                switch (k) {
+                    case "ZBOX_BRIDGE_PORT": BRIDGE_PORT = Integer.parseInt(v); break;
+                    case "ZSERVER_PORT": ZSERVER_PORT = Integer.parseInt(v); break;
+                    case "ZBOX_WORKSPACE_SRC": WORKSPACE_SRC = v; break;
+                }
+            }
+            log("配置：server=" + ZSERVER_PORT + " bridge=" + BRIDGE_PORT);
+        } catch (Exception e) {
+            log("配置读取失败，用默认值：" + e);
+        }
+    }
+
     /** 读取 assets 中的文本文件（UTF-8） */
     String readAsset(String name) throws Exception {
         try (InputStream in = getAssets().open(name)) {
@@ -212,14 +236,14 @@ public class MainActivity extends Activity {
             else if (r2.contains("WS_MOUNT_FAILED")) log("⚠ 工作区挂载失败，「选择项目」将不可用");
             if (r2.contains("WS_EMPTY")) log("⚠ 工作区为空（挂载源无内容），选文件夹会是空的");
 
-            // 3) 等官方 server（3030）就绪；桥（32123）作兜底
-            log("等待官方 UI server (127.0.0.1:3030)…");
+            // 3) 等官方 server 就绪；桥作兜底
+            log("等待官方 UI server (127.0.0.1:" + ZSERVER_PORT + ")…");
             boolean up = false;
             // 记录实际就绪端口：原实现两个分支都只置 up=true，
             // 而 openWeb() 写死 3030，导致回退到桥之后仍然打开 3030 → 必然白屏。
             int readyPort = 0;
             for (int i = 0; i < 60; i++) {
-                if (httpOk("http://127.0.0.1:3030/api/server-info", 1500)) { up = true; readyPort = 3030; break; }
+                if (httpOk("http://127.0.0.1:" + ZSERVER_PORT + "/api/server-info", 1500)) { up = true; readyPort = ZSERVER_PORT; break; }
                 Thread.sleep(1000);
             }
             if (!up) {
@@ -247,7 +271,7 @@ public class MainActivity extends Activity {
     }
 
     void openWeb(final int readyPortArg) {
-        int port = readyPortArg == 0 ? 3030 : readyPortArg;
+        int port = readyPortArg == 0 ? ZSERVER_PORT : readyPortArg;
         web = new WebView(this);
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
@@ -267,7 +291,7 @@ public class MainActivity extends Activity {
             log("使用内置桥接界面");
             // android_asset 需要 file 访问能力，桥模式单独打开
             s.setAllowFileAccess(true);
-            web.loadUrl("file:///android_asset/www/index.html");
+            web.loadUrl("file:///android_asset/www/index.html?port=" + BRIDGE_PORT);
         } else {
             web.loadUrl("http://127.0.0.1:" + port + "/");
         }

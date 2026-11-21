@@ -46,7 +46,10 @@
   <button id="stop" onclick="stop()">停止</button>
 </footer>
 <script>
-const BASE = 'http://127.0.0.1:32123';
+// bridge 端口由 MainActivity 通过 ?port= 传入（配置见 assets/zbox.conf），
+// 避免前端与 Java/脚本各写死一份导致静默失配
+const BRIDGE_PORT = new URLSearchParams(location.search).get('port') || '32123';
+const BASE = 'http://127.0.0.1:' + BRIDGE_PORT;
 // bridge 启动时生成一次性 token，/token 免鉴权可读；此后所有写操作都要带上
 let BRIDGE_TOKEN = null;
 async function ensureToken() {
