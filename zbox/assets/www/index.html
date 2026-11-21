@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>ZBox</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font: 14px/1.5 -apple-system,"Noto Sans SC",sans-serif; background:#101418; color:#dde3ea;
+         display:flex; flex-direction:column; height:100vh; }
+  header { display:flex; align-items:center; gap:10px; padding:10px 14px;
+           background:#161c22; border-bottom:1px solid #232b33; flex:none; }
+  header b { font-size:15px; }
+  #dot { width:9px; height:9px; border-radius:50%; background:#666; }
+  #dot.on { background:#3ddc84; } #dot.auth { background:#ffb347; }
+  #authBtn { display:none; margin-left:auto; background:#2b5fd9; color:#fff; border:0;
+             padding:5px 12px; border-radius:14px; font-size:12px; }
+  #log { flex:1; overflow-y:auto; padding:12px; display:flex; flex-direction:column; gap:8px; }
+  .msg { max-width:92%; padding:8px 12px; border-radius:12px; white-space:pre-wrap;
+         word-break:break-word; }
+  .user  { align-self:flex-end; background:#2b5fd9; color:#fff; border-bottom-right-radius:4px; }
+  .bot   { align-self:flex-start; background:#1c242c; border-bottom-left-radius:4px; }
+  .tool  { align-self:flex-start; background:#17202a; color:#8fb7d9; font:11px/1.4 monospace;
+           border:1px solid #25313c; border-radius:8px; }
+  .sys   { align-self:center; color:#5c6b7a; font-size:11px; }
+  .err   { align-self:flex-start; background:#3a1e22; color:#ff9e9e; }
+  pre { white-space:pre-wrap; word-break:break-all; font:11px/1.4 monospace; }
+  footer { flex:none; display:flex; gap:8px; padding:10px; background:#161c22;
+           border-top:1px solid #232b33; align-items:flex-end; }
+  #input { flex:1; background:#0c1116; color:#dde3ea; border:1px solid #25313c; border-radius:10px;
+           padding:10px; resize:none; font:14px/1.4 inherit; max-height:120px; }
+  button { border:0; border-radius:10px; padding:10px 16px; font-size:14px; }
+  #send { background:#2b5fd9; color:#fff; } #stop { background:#5d2b2b; color:#fff; display:none; }
+</style>
+</head>
+<body>
+<header>
+  <span id="dot"></span><b>ZBox</b><span id="wsp" style="font-size:11px;color:#5c6b7a"></span>
+  <button id="authBtn" onclick="doLogin()">登录</button>
+</header>
+<div id="log"></div>
+<footer>
+  <textarea id="input" rows="1" placeholder="给 agent 下个目标…"></textarea>
+  <button id="send" onclick="send()">发送</button>
+  <button id="stop" onclick="stop()">停止</button>
+</footer>
+<script>
+const BASE = 'http://127.0.0.1:32123';
+const logEl = document.getElementById('log'), input = document.getElementById('input');
+const sendBtn = document.getElementById('send'), stopBtn = document.getElementById('stop');
+const dot = document.getElementById('dot'), authBtn = document.getElementById('authBtn');
+let lastSeq = 0, authed = false;
+
+function add(cls, text) {
+  const d = document.createElement('div');
+  d.className = 'msg ' + cls;
+  d.textContent = text;
+  logEl.appendChild(d);
+  logEl.scrollTop = logEl.scrollHeight;
+  return d;
+}
+function addHtml(cls, html) {
+  const d = document.createElement('div');
+  d.className = 'msg ' + cls;
+  d.innerHTML = html;
+  logEl.appendChild(d);
+  logEl.scrollTop = logEl.scrollHeight;
+  return d;
+}
+
+async function send() {
+  const t = input.value.trim();
+  if (!t) return;
+  input.value = '';
+  add('user', t);
+  setRunning(true);
+  const r = await fetch(BASE + '/send', {method:'POST', body: JSON.stringify({prompt: t})});
+  if (!r.ok) { add('err', '发送失败: ' + r.status); setRunning(false); }
+}
+async function stop() { await fetch(BASE + '/stop', {method:'POST'}); }
+async function doLogin() {
+  add('sys', '打开授权流程…');
+  await fetch(BASE + '/login', {method:'POST'});
+}
+function setRunning(v) { sendBtn.style.display = v ? 'none' : ''; stopBtn.style.display = v ? '' : 'none'; }
+input.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } });
+
+const es = new EventSource(BASE + '/events');
+es.onmessage = (e) => {
+  let m; try { m = JSON.parse(e.data); } catch { return; }
+  const ev = m.event || {}, seq = m.seq || 0;
+  if (seq <= lastSeq && lastSeq > 0) return;
+  lastSeq = seq;
+  const src = ev.src || '', ph = ev.phase || '';
+  if (src === 'bridge' && ph === 'spawn') add('sys', '▸ 已发送，agent 思考中…');
+  else if (src === 'bridge' && (ph === 'done' || ph === 'exit')) { add('sys', '▸ 本轮结束'); setRunning(false); refreshStatus(); }
+  else if (src === 'bridge' && ph === 'error') add('err', ev.detail || 'bridge 错误');
+  else if (src === 'login' && ph === 'url') {
+    addHtml('sys', '请点击授权: <a style="color:#6ab7ff" href="' + ev.url + '">' + ev.url.slice(0, 60) + '…</a>');
+    location.href = ev.url;
+  }
+  else if (src === 'login' && ph === 'success') { add('sys', '✓ 登录成功'); refreshStatus(); }
+  else if (src === 'login' && ph === 'failed') add('err', '登录失败 code=' + ev.code);
+  else if (ev.kind === 'text') {
+    let t = ev.text || '';
+    try { const p = JSON.parse(t); t = p.text || p.content || p.delta || t; } catch {}
+    add('bot', t);
+  }
+  else if (ev.kind === 'tool') addHtml('tool', '<pre>' + (ev.detail || '').replace(/</g,'&lt;') + '</pre>');
+  else if (ev.phase === 'failed' || ev.error) add('err', ev.error || 'turn 失败');
+  else if (src === 'stderr' && ev.detail) add('err', ev.detail.slice(0, 200));
+};
+
+async function refreshStatus() {
+  try {
+    const s = await (await fetch(BASE + '/status')).json();
+    const a = await (await fetch(BASE + '/auth')).json();
+    authed = a.authed;
+    dot.className = authed ? 'on' : 'auth';
+    authBtn.style.display = authed ? 'none' : '';
+    document.getElementById('wsp').textContent = s.workspace || '';
+    if (!s.running) setRunning(false);
+  } catch {}
+}
+setInterval(refreshStatus, 3000);
+refreshStatus();
+add('sys', 'ZBox 已连接 bridge');
+</script>
+</body>
+</html>

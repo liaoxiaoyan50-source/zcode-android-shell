@@ -1,0 +1,43 @@
+# ---------- 大体积产物（不入库，重新构建即可再生）----------
+# 分层打包产物：layer1=Ubuntu rootfs，layer2=node+zcode+bridge，layer3=官方 server+web
+layer1.tar.gz
+layer2.tar.gz
+layer3.tar.gz
+zbox/assets/*.tar.gz
+
+# APK / 签名中间产物
+*.apk
+*.apks
+*.idsig
+zbox/.build/
+zbox/build.log
+
+# 构建用的巨型依赖（132MB robolectric android.jar）
+android.jar
+
+# ---------- 密钥：绝不入库 ----------
+# 签 ZBox 的 keystore，泄漏等于别人能给同包名 APK 签名做覆盖安装。
+# 请单独离线备份（U 盘 / 密码管理器），丢了就无法更新安装已发布版本。
+*.keystore
+*.jks
+*.p12
+local.properties
+
+# ---------- 运行时/日志目录 ----------
+.zcode/
+.mimosa/
+.remember/
+.v2c/
+.zbox-build/*.log
+.zbox-build/android-src/.gradle/
+.zbox-build/android-src/build/
+.zbox-build/android-src/app/build/
+
+# ---------- 通用 ----------
+.gradle/
+build/
+*.iml
+.idea/
+.DS_Store
+*.log
+node_modules/

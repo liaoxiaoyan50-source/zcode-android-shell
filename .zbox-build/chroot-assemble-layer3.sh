@@ -1,0 +1,81 @@
+#!/system/bin/sh
+# 组装 layer3 v2：手动独立化 server（dist + 官方依赖 npm install + web dist）
+R=/data/local/Droidspaces/Containers/000/rootfs/home/Gold/zbox-build/rootfs
+
+mountpoint -q "$R/dev"  || mount -o bind /dev "$R/dev"
+mountpoint -q "$R/proc" || mount -t proc proc "$R/proc"
+mountpoint -q "$R/sys"  || mount -t sysfs sys "$R/sys"
+mountpoint -q "$R/src"  || mount -o bind /data/local/Droidspaces/Containers/000/rootfs/home/Gold/zbox-build/src "$R/src"
+
+chroot "$R" /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+  HOME=/root TERM=xterm DEBIAN_FRONTEND=noninteractive /bin/sh -c '
+  set -e
+  export PATH=/opt/zbox/node/bin:$PATH
+  echo "=== 1. 骨架 ==="
+  rm -rf /srvstage
+  mkdir -p /srvstage/server/bin
+  cp -r /src/ZCode-main/packages/server/dist /srvstage/server/dist
+  mkdir -p /srvstage/server/web
+  cp -r /src/ZCode-main/packages/web/dist/. /srvstage/server/web/
+
+  echo "=== 2. package.json + 官方依赖安装 ==="
+  cat > /srvstage/server/package.json <<"EOF"
+{
+  "name": "zserver",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@hono/node-server": "^1.19.11",
+    "@hono/node-ws": "^1.3.0",
+    "@lydell/node-pty-linux-arm64": "1.2.0-beta.10",
+    "@napi-rs/keyring": "2.1.2",
+    "axios": "^1.13.6",
+    "hono": "^4.12.9",
+    "node-forge": "^1.4.0",
+    "node-pty": "^1.0.0",
+    "ssh2": "^1.17.0",
+    "undici": "^6.24.1",
+    "ws": "^8.20.0",
+    "yaml": "^2.9.0",
+    "yauzl": "^3.3.0",
+    "yazl": "^3.3.1"
+  }
+}
+EOF
+  cd /srvstage/server
+  npm install --omit=dev --no-audit --no-fund 2>&1 | tail -3
+
+  echo "=== 3. 关键依赖核验 ==="
+  for m in hono @hono/node-server @hono/node-ws @napi-rs/keyring node-forge node-pty ws undici axios yaml yauzl yazl; do
+    [ -d "node_modules/$m" ] && echo "OK $m" || echo "MISS $m"
+  done
+
+  echo "=== 4. 启动脚本 ==="
+  cat > bin/zserver.sh <<"EOF"
+#!/bin/sh
+export PORT=3030
+export ZCODE_SERVER_HOST=127.0.0.1
+export ZCODE_WEB_STATIC_ROOT=/opt/zserver/web
+export ZCODE_AGENT_SERVER_COMMAND=/opt/zbox/node/bin/node
+export ZCODE_AGENT_SERVER_ARGS_JSON='["/opt/zbox/runtime/zcode.cjs","app-server","--stdio"]'
+export ZCODE_DATA_BASE_DIR=/root/.zcode
+export ZCODE_STORAGE_DIR=/root/.zcode/storage
+export ZCODE_LOG_DIR=/root/.zcode/log
+export HOME=/root
+export LANG=C.UTF-8
+export TERM=xterm-256color
+mkdir -p "$ZCODE_STORAGE_DIR" "$ZCODE_LOG_DIR"
+cd /opt/zserver
+exec /opt/zbox/node/bin/node /opt/zserver/dist/entry-http.js
+EOF
+  chmod +x bin/zserver.sh
+
+  echo "=== 5. 打包 opt/zserver 层 ==="
+  mkdir -p /srvstage/opt
+  mv /srvstage/server /srvstage/opt/zserver
+  cd /srvstage
+  tar -czf /src/ZCode-main/layer3.tar.gz opt/zserver
+  ls -lh /src/ZCode-main/layer3.tar.gz
+  echo "=== ASSEMBLE_DONE ==="
+'
+echo "=== HOST_DONE ==="
