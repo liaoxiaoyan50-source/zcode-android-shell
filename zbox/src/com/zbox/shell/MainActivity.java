@@ -22,6 +22,7 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.nio.charset.StandardCharsets;
 import java.net.URL;
 
 /**
@@ -33,6 +34,8 @@ public class MainActivity extends Activity {
     static final String TAG = "ZBox";
     static final int BRIDGE_PORT = 32123;
     static final String WORKSPACE_SRC = "/storage/emulated/0/Zcode";
+    /** 单个 su 脚本的执行上限，超时即销毁进程 */
+    static final long SU_TIMEOUT_MS = 300_000L;
 
     File filesDir, rootfsDir;
     FrameLayout root;
@@ -70,10 +73,49 @@ public class MainActivity extends Activity {
 
     String su(String scriptPath) throws Exception {
         Process p = Runtime.getRuntime().exec(new String[]{"su", "-c", "sh " + scriptPath});
+        // 原实现先 readAll(stdout) 再 readAll(stderr)：若子进程 stderr 写满 64KB 管道
+        // 缓冲就会阻塞，stdout 永不 EOF，双方互等 → App 永久卡在启动日志上。
+        // 改为并发读取两路流。
+        final ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+        Thread errThread = new Thread(() -> {
+            try (InputStream es = p.getErrorStream()) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = es.read(buf)) > 0) errBuf.write(buf, 0, n);
+            } catch (Exception ignored) {}
+        });
+        errThread.setDaemon(true);
+        errThread.start();
         byte[] out = readAll(p.getInputStream());
-        String err = new String(readAll(p.getErrorStream()));
+        // 给 waitFor 设上限，避免 su 卡死时无限等待
+        final Process proc = p;
+        Thread timeoutThread = new Thread(() -> {
+            try { Thread.sleep(SU_TIMEOUT_MS); proc.destroy(); } catch (Exception ignored) {}
+        });
+        timeoutThread.setDaemon(true);
+        timeoutThread.start();
         int code = p.waitFor();
-        return "exit=" + code + "\n" + new String(out) + (err.isEmpty() ? "" : "\n[err] " + err.trim());
+        try { errThread.join(2000); } catch (InterruptedException ignored) {}
+        String err = new String(errBuf.toByteArray(), StandardCharsets.UTF_8);
+        String outStr = new String(out, StandardCharsets.UTF_8);
+        if (code != 0 && outStr.isEmpty() && err.isEmpty()) {
+            return "exit=" + code + "\n(超时或被终止，无输出)";
+        }
+        return "exit=" + code + "\n" + outStr + (err.isEmpty() ? "" : "\n[err] " + err.trim());
+    }
+
+    /** 读取文件末尾 maxBytes 字节（日志可能很大，全量读会 OOM；且报错在末尾） */
+    static String readTail(File f, int maxBytes) {
+        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r")) {
+            long len = raf.length();
+            long start = Math.max(0, len - maxBytes);
+            raf.seek(start);
+            byte[] b = new byte[(int) (len - start)];
+            raf.readFully(b);
+            return (start > 0 ? "…(前略)\n" : "") + new String(b, StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            return "";
+        }
     }
 
     static byte[] readAll(InputStream in) throws Exception {
@@ -98,7 +140,7 @@ public class MainActivity extends Activity {
                 .replace("%R%", rootfsDir.getAbsolutePath())
                 .replace("%F%", filesDir.getAbsolutePath());
         File f = new File(filesDir, name);
-        try (FileOutputStream fo = new FileOutputStream(f)) { fo.write(real.getBytes()); }
+        try (FileOutputStream fo = new FileOutputStream(f)) { fo.write(real.getBytes(StandardCharsets.UTF_8)); }
         if (!f.setReadable(true, false)) log("warn: setReadable failed " + name);
         if (!f.setExecutable(true, false)) log("warn: setExecutable failed " + name);
         return f.getAbsolutePath();
@@ -206,53 +248,62 @@ public class MainActivity extends Activity {
             // 3) 等官方 server（3030）就绪；桥（32123）作兜底
             log("等待官方 UI server (127.0.0.1:3030)…");
             boolean up = false;
+            // 记录实际就绪端口：原实现两个分支都只置 up=true，
+            // 而 openWeb() 写死 3030，导致回退到桥之后仍然打开 3030 → 必然白屏。
+            int readyPort = 0;
             for (int i = 0; i < 60; i++) {
-                if (httpOk("http://127.0.0.1:3030/api/server-info", 1500)) { up = true; break; }
+                if (httpOk("http://127.0.0.1:3030/api/server-info", 1500)) { up = true; readyPort = 3030; break; }
                 Thread.sleep(1000);
             }
             if (!up) {
                 log("官方 server 未就绪，回退桥接模式…");
                 for (int i = 0; i < 30; i++) {
-                    if (httpOk("http://127.0.0.1:" + BRIDGE_PORT + "/status", 1500)) { up = true; break; }
+                    if (httpOk("http://127.0.0.1:" + BRIDGE_PORT + "/status", 1500)) { up = true; readyPort = BRIDGE_PORT; break; }
                     Thread.sleep(1000);
                 }
             }
             if (!up) {
-                File bl = new File(filesDir, "zserver.log");
-                String tail = "";
-                try (FileInputStream fi = new FileInputStream(bl)) {
-                    byte[] b = readAll(fi);
-                    tail = new String(b);
-                } catch (Exception ignored) {}
-                File bl2 = new File(filesDir, "bridge.log");
-                try (FileInputStream fi = new FileInputStream(bl2)) {
-                    byte[] b = readAll(fi);
-                    tail += "\n---bridge---\n" + new String(b);
-                } catch (Exception ignored) {}
-                fail("server 未就绪\n" + tail.substring(0, Math.min(tail.length(), 800)));
+                // 只取末尾：报错在最后，全量读大日志既慢又可能 OOM
+                String tail = readTail(new File(filesDir, "zserver.log"), 4096);
+                tail += "\n--- bridge ---\n" + readTail(new File(filesDir, "bridge.log"), 2048);
+                fail("server 未就绪\n" + tail);
                 return;
             }
             log("server 就绪 ✓ 打开官方 UI");
 
             // 4) WebView
-            ui.post(this::openWeb);
+            final int port = readyPort;
+            ui.post(() -> openWeb(port));
         } catch (Exception e) {
             fail("异常: " + e);
         }
     }
 
-    void openWeb() {
+    void openWeb(final int readyPortArg) {
+        int port = readyPortArg == 0 ? 3030 : readyPortArg;
         web = new WebView(this);
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
-        s.setAllowFileAccess(true);
+        // 本地 127.0.0.1 页面不需要 file:// 访问能力。
+        // 但桥模式要加载 file:///android_asset/ —— 该路径由 allowFileAccess 控制，
+        // 所以只在官方 UI 模式下关闭。
+        s.setAllowFileAccess(false);
         web.setWebViewClient(new WebViewClient());
         web.setBackgroundColor(Color.parseColor("#101418"));
         root.removeAllViews();
         root.addView(web, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        web.loadUrl("http://127.0.0.1:3030/");
+        // 桥模式没有自带首页（bridge 只提供 /status /send /events 等 JSON 接口），
+        // 直接打开 32123 会是 404。这时用打包进 assets 的桥 UI。
+        if (port == BRIDGE_PORT) {
+            log("使用内置桥接界面");
+            // android_asset 需要 file 访问能力，桥模式单独打开
+            s.setAllowFileAccess(true);
+            web.loadUrl("file:///android_asset/www/index.html");
+        } else {
+            web.loadUrl("http://127.0.0.1:" + port + "/");
+        }
     }
 
     @Override public void onBackPressed() {
