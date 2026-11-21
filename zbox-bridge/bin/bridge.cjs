@@ -1,0 +1,312 @@
+#!/opt/zbox/node/bin/node
+// ZBox Bridge v2 — ZCode Protocol (app-server stdio) 客户端 + HTTP/SSE 服务
+// WebView(APK) <-> SSE + POST <-> {id,method,params} <-> zbox app-server
+'use strict';
+const http = require('http');
+const { spawn } = require('child_process');
+const fs = require('fs');
+const path = require('path');
+const readline = require('readline');
+
+const PORT = parseInt(process.env.ZBOX_BRIDGE_PORT || '32123', 10);
+const HOST = '127.0.0.1';
+const WORKSPACE = process.env.ZBOX_WORKSPACE || '/workspace';
+const RUNTIME = process.env.ZBOX_RUNTIME || '/opt/zbox/runtime/zcode.cjs';
+const NODE_BIN = process.env.ZBOX_NODE || '/opt/zbox/node/bin/node';
+const MODEL = process.env.ZBOX_MODEL || ''; // "providerId/modelId"，可选
+const MAX_EVENTS = 800;
+
+const state = {
+  proc: null, rl: null, ready: false, nextId: 1,
+  pending: new Map(),            // id -> {resolve, reject, timer}
+  sessions: new Map(),           // sessionId -> {model, mode}
+  currentSession: null,
+  running: false,
+  loginChild: null, authed: false,
+  events: [], clients: new Set(), seq: 0,
+  history: [],                   // {role, text}
+};
+
+function pushEvent(event) {
+  state.seq += 1;
+  const e = { seq: state.seq, event };
+  state.events.push(e);
+  if (state.events.length > MAX_EVENTS) state.events.shift();
+  for (const res of state.clients) { try { res.write(`data: ${JSON.stringify(e)}\n\n`); } catch (_) {} }
+}
+
+// ---------- ZCode Protocol (app-server stdio) ----------
+
+function procStart() {
+  if (state.proc) return;
+  state.proc = spawn(NODE_BIN, [RUNTIME, 'app-server'], {
+    cwd: WORKSPACE,
+    env: process.env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  state.proc.on('exit', (code) => {
+    pushEvent({ src: 'bridge', phase: 'server_exit', code });
+    state.proc = null; state.ready = false;
+    // 自动重启
+    setTimeout(procStart, 1500);
+  });
+  state.rl = readline.createInterface({ input: state.proc.stdout });
+  state.rl.on('line', (line) => {
+    const t = line.trim(); if (!t) return;
+    let m; try { m = JSON.parse(t); } catch (_) { return; }
+    if (m.id !== undefined && (m.result !== undefined || m.error !== undefined)) {
+      const p = state.pending.get(m.id);
+      if (p) {
+        state.pending.delete(m.id);
+        clearTimeout(p.timer);
+        if (m.error) p.reject(Object.assign(new Error(m.error.message || 'protocol error'), { code: m.error.code, data: m.error.data }));
+        else p.resolve(m.result);
+      }
+      return;
+    }
+    if (m.method === 'session/event') {
+      const ev = m.params || {};
+      handleSessionEvent(ev);
+      return;
+    }
+    // 服务端 → 客户端请求。
+    // 注意：session/requestRuntimePreferences 是**必须应答**的协议请求，服务端会等待
+    // 客户端回包；一律回 -32601 会让 session/create 在 15s 后抛
+    // "Client request timed out"，进而使 startTurn 永久卡在 running。
+    if (m.method !== undefined && m.id !== undefined && m.result === undefined && m.error === undefined) {
+      respondToServerRequest(m);
+      return;
+    }
+    // 其他通知（startup/* 等）忽略
+  });
+  state.proc.stderr.on('data', (d) => {
+    const s = String(d);
+    if (s.trim()) pushEvent({ src: 'server_stderr', detail: s.slice(0, 300) });
+  });
+}
+
+// 服务端 → 客户端请求的应答。
+// runtimePreferences 的 schema 里绝大多数字段带 .default()，只有少数是必填，
+// 所以这里给出「最小合法对象」，其余交给服务端默认值。
+function respondToServerRequest(m) {
+  let payload;
+  switch (m.method) {
+    case 'session/requestRuntimePreferences':
+      payload = { nativeSearchEnhancementsEnabled: true };
+      break;
+    case 'interaction/requestPermission':
+      // 手机壳没有交互式授权 UI，一律拒绝（安全默认），事件推给前端展示。
+      pushEvent({ src: 'bridge', phase: 'permission', detail: 'permission request denied (no UI)' });
+      payload = { decision: 'deny' };
+      break;
+    case 'interaction/requestUserInput':
+      payload = { cancelled: true };
+      break;
+    case 'interaction/requestCredentialCipher':
+    case 'interaction/requestProviderRuntimeHeaders':
+    case 'interaction/requestOfficialMcpAuthHeaders':
+      // 这些是给「桌面端有凭据存储」的场景用的；手机壳不提供，回空对象让服务端走降级。
+      payload = {};
+      break;
+    default:
+      // 未知请求：仍然回 -32601，但这条路径已不再是 runtimePreferences 的必经之路。
+      try {
+        state.proc.stdin.write(JSON.stringify({
+          id: m.id,
+          error: { code: -32601, message: 'method not implemented: ' + m.method },
+        }) + '\n');
+      } catch (_) {}
+      return;
+  }
+  try {
+    state.proc.stdin.write(JSON.stringify({ id: m.id, result: payload }) + '\n');
+  } catch (_) {}
+}
+
+function rpc(method, params, timeoutMs = 120000) {
+  if (!state.proc) procStart();
+  const id = state.nextId++;
+  const msg = JSON.stringify({ id, method, params }) + '\n';
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      state.pending.delete(id);
+      reject(new Error('timeout: ' + method));
+    }, timeoutMs);
+    state.pending.set(id, { resolve, reject, timer });
+    try { state.proc.stdin.write(msg); } catch (e) { clearTimeout(timer); state.pending.delete(id); reject(e); }
+  });
+}
+
+function handleSessionEvent(ev) {
+  const type = ev.type || '';
+  // 归一化为 UI 事件
+  const p = ev.payload || {};
+  if (type === 'session.titleUpdated') pushEvent({ src: 'session', phase: 'title', title: (p.title || '').slice(0, 80) });
+  else if (type === 'turn.started') { state.running = true; pushEvent({ src: 'session', phase: 'thinking', model: modelOf(ev) }); }
+  else if (type === 'turn.completed') { state.running = false; pushEvent({ src: 'session', phase: 'done' }); }
+  else if (type === 'turn.failed') {
+    state.running = false;
+    const err = p.error || {};
+    pushEvent({ src: 'session', phase: 'failed', error: (err.message || '').slice(0, 300), detail: (err.detail || '').slice(0, 400) });
+  }
+  else if (/message|text|delta/i.test(type)) pushEvent({ src: 'session', kind: 'text', text: JSON.stringify(p).slice(0, 4000), type });
+  else if (/tool/i.test(type)) pushEvent({ src: 'session', kind: 'tool', type, detail: JSON.stringify(p).slice(0, 1200) });
+  else if (type === 'permission.requested' || /permission/i.test(type)) pushEvent({ src: 'session', phase: 'permission', type, detail: JSON.stringify(p).slice(0, 800) });
+}
+
+function modelOf(ev) {
+  try {
+    const ms = ev.payload && ev.payload.intent && ev.payload.intent.modelSelection;
+    return ms ? `${ms.providerId}/${ms.modelId}` : '';
+  } catch (_) { return ''; }
+}
+
+async function ensureSession() {
+  if (state.currentSession) return state.currentSession;
+  const params = { workspace: { workspacePath: WORKSPACE, workspaceKey: WORKSPACE } };
+  if (MODEL) {
+    const i = MODEL.indexOf('/');
+    params.model = { providerId: MODEL.slice(0, i), modelId: MODEL.slice(i + 1) };
+  }
+  try {
+    const r = await rpc('session/create', params);
+    state.currentSession = r.session ? r.session.sessionId : (r.sessionId || null);
+  } catch (e) {
+    // 别把失败结果缓存成 currentSession，否则后续每一轮都会拿一个无效 id 继续失败。
+    state.currentSession = null;
+    throw e;
+  }
+  pushEvent({ src: 'bridge', phase: 'session_created', sessionId: state.currentSession, model: MODEL });
+  return state.currentSession;
+}
+
+async function startTurn(prompt) {
+  if (state.running) throw new Error('turn in progress');
+  const sid = await ensureSession();
+  state.running = true;
+  pushEvent({ src: 'bridge', phase: 'spawn', prompt: prompt.slice(0, 200) });
+  state.history.push({ role: 'user', text: prompt });
+  try {
+    return await rpc('session/send', { sessionId: sid, inputId: 'in_' + Date.now(), content: prompt });
+  } catch (e) {
+    // 关键：rpc 失败/超时后必须把 running 复位，否则 UI 永远停在「思考中」，
+    // 且后续所有 /send 都会被 'turn in progress' 拒绝，直到进程重启。
+    state.running = false;
+    state.history.pop();
+    pushEvent({
+      src: 'bridge',
+      phase: 'error',
+      detail: 'send failed: ' + String(e && e.message || e).slice(0, 300),
+    });
+    throw e;
+  }
+}
+
+// ---------- HTTP/SSE ----------
+
+function readBody(req) {
+  return new Promise((resolve) => {
+    let b = '';
+    req.on('data', (c) => { b += c; if (b.length > 1e6) req.destroy(); });
+    req.on('end', () => { try { resolve(JSON.parse(b || '{}')); } catch (_) { resolve({}); } });
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Headers', '*');
+  if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
+
+  if (req.url === '/events') {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
+    for (const e of state.events) { try { res.write(`data: ${JSON.stringify(e)}\n\n`); } catch (_) {} }
+    state.clients.add(res);
+    req.on('close', () => state.clients.delete(res));
+    return;
+  }
+
+  if (req.method === 'POST' && req.url === '/send') {
+    const body = await readBody(req);
+    const prompt = (body.prompt || '').trim();
+    if (!prompt) { res.writeHead(400); return res.end('{"error":"empty prompt"}'); }
+    try {
+      await startTurn(prompt);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end('{"ok":true}');
+    } catch (e) {
+      state.running = false;
+      res.writeHead(500);
+      return res.end(JSON.stringify({ error: String(e.message || e).slice(0, 300) }));
+    }
+  }
+
+  if (req.url === '/status') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ running: state.running, seq: state.seq, history: state.history, workspace: WORKSPACE, ready: state.ready }));
+  }
+
+  if (req.method === 'POST' && req.url === '/stop') {
+    try { if (state.currentSession) await rpc('session/stop', { sessionId: state.currentSession }, 8000); } catch (_) {}
+    res.writeHead(200); return res.end('{"ok":true}');
+  }
+
+  if (req.method === 'POST' && req.url === '/login') {
+    if (state.loginChild) { res.writeHead(409); return res.end('{"error":"login in progress"}'); }
+    const lc = spawn(NODE_BIN, [RUNTIME, 'login', '--no-browser'], { cwd: WORKSPACE, env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
+    state.loginChild = lc;
+    lc.stdout.on('data', (d) => {
+      const m = String(d).match(/https:\/\/[^\s]*(z\.ai|bigmodel)[^\s]*/);
+      if (m) pushEvent({ src: 'login', phase: 'url', url: m[0] });
+    });
+    lc.stderr.on('data', (d) => pushEvent({ src: 'login', detail: String(d).slice(0, 300) }));
+    lc.on('exit', (code) => {
+      state.loginChild = null;
+      state.authed = code === 0;
+      pushEvent({ src: 'login', phase: code === 0 ? 'success' : 'failed', code });
+      // 登录成功后重开协议服务器（拿到新凭据）
+      if (code === 0 && state.proc) { try { state.proc.kill(); } catch (_) {} }
+    });
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end('{"ok":true,"pending":true}');
+  }
+
+  if (req.url === '/auth') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ authed: !!state.authed, loginPending: !!state.loginChild }));
+  }
+
+  if (req.method === 'POST' && req.url === '/model') {
+    const body = await readBody(req);
+    // body.model = "providerId/modelId"
+    try {
+      const sid = await ensureSession();
+      const [providerId, modelId] = (body.model || '').split('/');
+      await rpc('session/setModel', { sessionId: sid, model: { providerId, modelId } });
+      pushEvent({ src: 'bridge', phase: 'model_set', model: body.model });
+      res.writeHead(200); return res.end('{"ok":true}');
+    } catch (e) { res.writeHead(500); return res.end(JSON.stringify({ error: String(e.message || e).slice(0, 200) })); }
+  }
+
+  res.writeHead(404); res.end('not found');
+});
+
+// 崩溃日志写入 ZCODE_LOG_DIR（生产环境）；心跳仅调试用（ZBOX_BRIDGE_HEARTBEAT=1）
+const crashLog = path.join(process.env.ZCODE_LOG_DIR || '/root/.zcode/log', 'bridge-crash.log');
+process.on('uncaughtException', (e) => { try { fs.appendFileSync(crashLog, 'UNCAUGHT: ' + (e.stack || e) + '\n'); } catch (_) {} process.exit(1); });
+process.on('unhandledRejection', (e) => { try { fs.appendFileSync(crashLog, 'REJECTION: ' + (e && (e.stack || e.message || e)) + '\n'); } catch (_) {} });
+if (process.env.ZBOX_BRIDGE_HEARTBEAT === '1') {
+  setInterval(() => { try { fs.appendFileSync(crashLog, 'HB pid=' + process.pid + '\n'); } catch (_) {} }, 30000);
+}
+
+server.listen(PORT, HOST, () => {
+  console.log(`[zbox-bridge] listening on http://${HOST}:${PORT} ws=${WORKSPACE} model=${MODEL || '(default)'}`);
+  fs.writeFileSync(path.join(__dirname, 'bridge.pid'), String(process.pid));
+  const dataBase = process.env.ZCODE_DATA_BASE_DIR || '/root/.zcode';
+  const credCandidates = [
+    path.join(dataBase, '.zcode/v2/credentials.json'),
+    path.join(dataBase, 'v2/credentials.json'),
+  ];
+  state.authed = credCandidates.some((p) => { try { return fs.existsSync(p); } catch (_) { return false; } });
+  if (state.authed) console.log('[zbox-bridge] existing credentials found');
+  procStart();
+});
