@@ -47,6 +47,20 @@
 </footer>
 <script>
 const BASE = 'http://127.0.0.1:32123';
+// bridge 启动时生成一次性 token，/token 免鉴权可读；此后所有写操作都要带上
+let BRIDGE_TOKEN = null;
+async function ensureToken() {
+  if (BRIDGE_TOKEN) return BRIDGE_TOKEN;
+  try { BRIDGE_TOKEN = (await (await fetch(BASE + '/token')).json()).token; } catch {}
+  return BRIDGE_TOKEN;
+}
+// 统一出口：自动附加 X-Bridge-Token
+async function api(path, opts) {
+  const tk = await ensureToken();
+  const o = Object.assign({}, opts);
+  o.headers = Object.assign({}, o.headers, tk ? {'X-Bridge-Token': tk} : {});
+  return fetch(BASE + path, o);
+}
 const logEl = document.getElementById('log'), input = document.getElementById('input');
 const sendBtn = document.getElementById('send'), stopBtn = document.getElementById('stop');
 const dot = document.getElementById('dot'), authBtn = document.getElementById('authBtn');
@@ -75,19 +89,24 @@ async function send() {
   input.value = '';
   add('user', t);
   setRunning(true);
-  const r = await fetch(BASE + '/send', {method:'POST', body: JSON.stringify({prompt: t})});
+  const r = await api('/send', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({prompt: t})});
   if (!r.ok) { add('err', '发送失败: ' + r.status); setRunning(false); }
 }
-async function stop() { await fetch(BASE + '/stop', {method:'POST'}); }
+async function stop() { await api('/stop', {method:'POST'}); }
 async function doLogin() {
   add('sys', '打开授权流程…');
-  await fetch(BASE + '/login', {method:'POST'});
+  await api('/login', {method:'POST'});
 }
 function setRunning(v) { sendBtn.style.display = v ? 'none' : ''; stopBtn.style.display = v ? '' : 'none'; }
 input.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } });
 
-const es = new EventSource(BASE + '/events');
-es.onmessage = (e) => {
+let es = null;
+function connectEvents() {
+  if (es) es.close();
+  es = new EventSource(BASE + '/events?token=' + encodeURIComponent(BRIDGE_TOKEN || ''));
+  es.onmessage = onEvent;
+}
+function onEvent(e) {
   let m; try { m = JSON.parse(e.data); } catch { return; }
   const ev = m.event || {}, seq = m.seq || 0;
   if (seq <= lastSeq && lastSeq > 0) return;
@@ -114,8 +133,8 @@ es.onmessage = (e) => {
 
 async function refreshStatus() {
   try {
-    const s = await (await fetch(BASE + '/status')).json();
-    const a = await (await fetch(BASE + '/auth')).json();
+    const s = await (await api('/status')).json();
+    const a = await (await api('/auth')).json();
     authed = a.authed;
     dot.className = authed ? 'on' : 'auth';
     authBtn.style.display = authed ? 'none' : '';
@@ -124,8 +143,12 @@ async function refreshStatus() {
   } catch {}
 }
 setInterval(refreshStatus, 3000);
-refreshStatus();
-add('sys', 'ZBox 已连接 bridge');
+(async () => {
+  await ensureToken();     // 先拿 token，EventSource 不能带自定义头，只能走 query
+  connectEvents();
+  refreshStatus();
+})();
+add('sys', 'ZBox 正在连接 bridge…');
 </script>
 </body>
 </html>

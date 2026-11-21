@@ -242,6 +242,17 @@ async function startTurn(prompt) {
 
 // ---------- HTTP/SSE ----------
 
+// 访问控制，对齐官方 zserver 的思路（官方对 /ws*、/api/* 校验 token）。
+// 本服务只监听 127.0.0.1，但浏览器里的任意网页仍可跨域向本机发请求
+// （DNS rebinding / 恶意页面），而 /send 能让 agent 在 root chroot 里执行命令。
+// 因此：
+//   1) CORS 不再回通配 *，只允许本地来源；
+//   2) 有副作用的接口要求一次性 token（启动时生成，经 /token 暴露给本机 UI）。
+const LOCAL_ORIGIN_RE = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/;
+const BRIDGE_TOKEN = process.env.ZBOX_BRIDGE_TOKEN || require('crypto').randomBytes(16).toString('hex');
+// 只读且无副作用，允许免 token（前端每 3s 轮询，避免其被 CORS 预检拖慢）
+const PUBLIC_PATHS = new Set(['/status', '/auth', '/token']);
+
 function readBody(req) {
   return new Promise((resolve) => {
     let b = '';
@@ -250,12 +261,47 @@ function readBody(req) {
   });
 }
 
+function originAllowed(origin) {
+  // 无 Origin 头：同源/非浏览器客户端（curl、WebView file://），放行
+  if (!origin) return true;
+  // file:// 页面在 WebView 里 Origin 为 "null"
+  if (origin === 'null') return true;
+  return LOCAL_ORIGIN_RE.test(origin);
+}
+
+function tokenOk(req, url) {
+  if (PUBLIC_PATHS.has(url.pathname)) return true;
+  const t = req.headers['x-bridge-token'] || url.searchParams.get('token');
+  return t === BRIDGE_TOKEN;
+}
+
 const server = http.createServer(async (req, res) => {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Headers', '*');
+  const origin = req.headers.origin;
+  if (!originAllowed(origin)) {
+    res.writeHead(403, { 'Content-Type': 'application/json' });
+    return res.end('{"error":"origin not allowed"}');
+  }
+  if (origin) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+  }
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Bridge-Token');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
 
-  if (req.url === '/events') {
+  const url = new URL(req.url, `http://127.0.0.1:${PORT}`);
+
+  if (url.pathname === '/token') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ token: BRIDGE_TOKEN }));
+  }
+
+  if (!tokenOk(req, url)) {
+    res.writeHead(401, { 'Content-Type': 'application/json' });
+    return res.end('{"error":"unauthorized"}');
+  }
+
+  if (url.pathname === '/events') {
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
     for (const e of state.events) { try { res.write(`data: ${JSON.stringify(e)}\n\n`); } catch (_) {} }
     state.clients.add(res);
@@ -263,7 +309,7 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  if (req.method === 'POST' && req.url === '/send') {
+  if (req.method === 'POST' && url.pathname === '/send') {
     const body = await readBody(req);
     const prompt = (body.prompt || '').trim();
     if (!prompt) { res.writeHead(400); return res.end('{"error":"empty prompt"}'); }
@@ -278,12 +324,12 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  if (req.url === '/status') {
+  if (url.pathname === '/status') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     return res.end(JSON.stringify({ running: state.running, seq: state.seq, history: state.history, workspace: WORKSPACE, ready: state.ready }));
   }
 
-  if (req.method === 'POST' && req.url === '/stop') {
+  if (req.method === 'POST' && url.pathname === '/stop') {
     // 与官方 zserver 对齐：停止成功后必须把会话状态收敛回 idle。
     // 原实现只发 RPC 不碰 state.running，一旦 turn.completed 没到达（事件层漏收），
     // running 就永久为 true，后续所有 /send 都被 'turn in progress' 拒绝。
@@ -293,7 +339,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200); return res.end('{"ok":true}');
   }
 
-  if (req.method === 'POST' && req.url === '/login') {
+  if (req.method === 'POST' && url.pathname === '/login') {
     if (state.loginChild) { res.writeHead(409); return res.end('{"error":"login in progress"}'); }
     const lc = spawn(NODE_BIN, [RUNTIME, 'login', '--no-browser'], { cwd: WORKSPACE, env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
     state.loginChild = lc;
@@ -313,7 +359,7 @@ const server = http.createServer(async (req, res) => {
     return res.end('{"ok":true,"pending":true}');
   }
 
-  if (req.url === '/auth') {
+  if (url.pathname === '/auth') {
     // 与官方口径对齐：授权为真的判据是「agent 侧确实存在可用模型」，
     // 而不是「凭据文件存在」。凭据文件存在但解不开/已过期时，旧实现谎报 authed=true，
     // 前端显示绿灯但实际调不通，用户完全看不出问题在哪。
@@ -328,7 +374,7 @@ const server = http.createServer(async (req, res) => {
     }));
   }
 
-  if (req.method === 'POST' && req.url === '/model') {
+  if (req.method === 'POST' && url.pathname === '/model') {
     const body = await readBody(req);
     // body.model = "providerId/modelId"
     try {
