@@ -276,8 +276,18 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.url === '/auth') {
+    // 与官方口径对齐：授权为真的判据是「agent 侧确实存在可用模型」，
+    // 而不是「凭据文件存在」。凭据文件存在但解不开/已过期时，旧实现谎报 authed=true，
+    // 前端显示绿灯但实际调不通，用户完全看不出问题在哪。
+    const status = await probeAuthStatus();
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify({ authed: !!state.authed, loginPending: !!state.loginChild }));
+    return res.end(JSON.stringify({
+      authed: status.authed,
+      loginPending: !!state.loginChild,
+      // 供前端区分「没登录」和「登录了但无授权模型」两种失败
+      modelsAvailable: status.modelsAvailable,
+      credentialsPresent: status.credentialsPresent,
+    }));
   }
 
   if (req.method === 'POST' && req.url === '/model') {
@@ -303,15 +313,42 @@ if (process.env.ZBOX_BRIDGE_HEARTBEAT === '1') {
   setInterval(() => { try { fs.appendFileSync(crashLog, 'HB pid=' + process.pid + '\n'); } catch (_) {} }, 30000);
 }
 
-server.listen(PORT, HOST, () => {
-  console.log(`[zbox-bridge] listening on http://${HOST}:${PORT} ws=${WORKSPACE} model=${MODEL || '(default)'}`);
-  fs.writeFileSync(path.join(__dirname, 'bridge.pid'), String(process.pid));
+// 与官方 server 对齐的授权探测：向 agent 询问当前可用模型列表。
+// 官方 UI 判断「能否开始对话」用的就是 provider-settings/模型可用性，
+// 而不是凭据文件是否存在。这里用 session/create 返回的 model.available 作为真值。
+async function probeAuthStatus() {
+  const credentialsPresent = credentialsFileExists();
+  let modelsAvailable = 0;
+  try {
+    const r = await rpc('session/create', {
+      workspace: { workspacePath: WORKSPACE, workspaceKey: WORKSPACE },
+    }, 20000);
+    const id = r.session ? r.session.sessionId : r.sessionId;
+    if (id) state.currentSession = id;
+    const avail = (r.model && Array.isArray(r.model.available)) ? r.model.available : [];
+    modelsAvailable = avail.length;
+  } catch (_) {
+    // 探测失败不等于「已授权」，保守返回 false
+    modelsAvailable = 0;
+  }
+  // 判定：有可用模型才算真正可用；仅文件存在只能说明「登录过」
+  return { authed: modelsAvailable > 0, modelsAvailable, credentialsPresent };
+}
+
+function credentialsFileExists() {
   const dataBase = process.env.ZCODE_DATA_BASE_DIR || '/root/.zcode';
-  const credCandidates = [
+  const candidates = [
     path.join(dataBase, '.zcode/v2/credentials.json'),
     path.join(dataBase, 'v2/credentials.json'),
   ];
-  state.authed = credCandidates.some((p) => { try { return fs.existsSync(p); } catch (_) { return false; } });
+  return candidates.some((p) => { try { return fs.existsSync(p); } catch (_) { return false; } });
+}
+
+server.listen(PORT, HOST, () => {
+  console.log(`[zbox-bridge] listening on http://${HOST}:${PORT} ws=${WORKSPACE} model=${MODEL || '(default)'}`);
+  fs.writeFileSync(path.join(__dirname, 'bridge.pid'), String(process.pid));
+  // 只作为启动提示，不再作为授权真值（真值见 probeAuthStatus）
+  state.authed = credentialsFileExists();
   if (state.authed) console.log('[zbox-bridge] existing credentials found');
   procStart();
 });
