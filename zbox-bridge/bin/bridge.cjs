@@ -246,7 +246,12 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'POST' && req.url === '/stop') {
+    // 与官方 zserver 对齐：停止成功后必须把会话状态收敛回 idle。
+    // 原实现只发 RPC 不碰 state.running，一旦 turn.completed 没到达（事件层漏收），
+    // running 就永久为 true，后续所有 /send 都被 'turn in progress' 拒绝。
     try { if (state.currentSession) await rpc('session/stop', { sessionId: state.currentSession }, 8000); } catch (_) {}
+    state.running = false;
+    pushEvent({ src: 'bridge', phase: 'stopped' });
     res.writeHead(200); return res.end('{"ok":true}');
   }
 
