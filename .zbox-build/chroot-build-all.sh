@@ -1,12 +1,12 @@
 #!/system/bin/sh
 # 一体化：chroot 环境准备 + pnpm install + 构建 web/server（由 root 执行）
-R=/data/local/Droidspaces/Containers/000/rootfs/home/Gold/zbox-build/rootfs
+. "$(dirname "$0")/_env.sh"
 
 mountpoint -q "$R/dev"  || mount -o bind /dev "$R/dev"
 mountpoint -q "$R/proc" || mount -t proc proc "$R/proc"
 mountpoint -q "$R/sys"  || mount -t sysfs sys "$R/sys"
 mkdir -p "$R/src"
-mountpoint -q "$R/src" || mount -o bind /data/local/Droidspaces/Containers/000/rootfs/home/Gold/zbox-build/src "$R/src"
+mountpoint -q "$R/src" || mount -o bind "$SRC" "$R/src"
 
 chroot "$R" /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
   HOME=/root TERM=xterm DEBIAN_FRONTEND=noninteractive /bin/sh -c '

@@ -1,8 +1,8 @@
 #!/system/bin/sh
 # 在 chroot 内编译 node-pty 的 linux-arm64 绑定，替换进 /srvstage 并重打 layer3
-R=/data/local/Droidspaces/Containers/000/rootfs/home/Gold/zbox-build/rootfs
+. "$(dirname "$0")/_env.sh"
 
-mountpoint -q "$R/src" || mount -o bind /data/local/Droidspaces/Containers/000/rootfs/home/Gold/zbox-build/src "$R/src"
+mountpoint -q "$R/src" || mount -o bind "$SRC" "$R/src"
 
 chroot "$R" /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
   HOME=/root TERM=xterm DEBIAN_FRONTEND=noninteractive /bin/sh -c '

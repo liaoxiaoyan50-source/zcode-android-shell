@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # ZBox Layer 1 依赖安装（幂等）：修复 /tmp 权限后安装最小包
-R=/data/local/Droidspaces/Containers/000/rootfs/home/Gold/zbox-build/rootfs
+. "$(dirname "$0")/_env.sh"
 echo "=== /tmp 权限 ==="
 chmod 1777 "$R/tmp"
 ls -ld "$R/tmp"

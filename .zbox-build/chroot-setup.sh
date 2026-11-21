@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # ZBox Layer 1 构建辅助：root 侧 chroot 安装最小依赖
-R=/data/local/Droidspaces/Containers/000/rootfs/home/Gold/zbox-build/rootfs
+. "$(dirname "$0")/_env.sh"
 
 # 挂载伪文件系统
 mkdir -p "$R/proc" "$R/sys" "$R/dev"
