@@ -112,11 +112,13 @@ public class MainActivity extends Activity {
             String check = writeScript("zcheck.sh",
                     "id; echo ---; [ -f %R%/etc/os-release ] && echo L1_OK || echo L1_MISSING; "
                   + "[ -f %R%/opt/zbox/bin/zbox-bridge.sh ] && echo L2_OK || echo L2_MISSING; "
-                  + "pgrep -f bridge.js >/dev/null 2>&1 && echo BRIDGE_UP || echo BRIDGE_DOWN\n");
+                  + "pgrep -f bridge[.]cjs >/dev/null 2>&1 && echo BRIDGE_UP || echo BRIDGE_DOWN\n");
             String r0 = su(check);
             log("root: " + firstLine(r0));
             if (!r0.contains("uid=0")) { fail("未获得 root（chroot 必需）\n" + r0); return; }
             boolean l1ok = r0.contains("L1_OK"), l2ok = r0.contains("L2_OK");
+            // 这行输出原先无人读取，等于白探测；现在如实反映到界面
+            if (r0.contains("BRIDGE_UP")) log("bridge 已在运行中");
 
             // 1) Layer1: 解压 ubuntu rootfs（首次）
             if (!l1ok) {
@@ -149,20 +151,43 @@ public class MainActivity extends Activity {
                   + "  else echo L3_NOT_FOUND; fi\n"
                   + "fi\n"
                   + "mkdir -p " + WORKSPACE_SRC + " $R/workspace 2>/dev/null\n"
-                  + "mountpoint -q $R/workspace 2>/dev/null || mount -o bind " + WORKSPACE_SRC + " $R/workspace 2>/dev/null"
-                  + " || mount -o bind /mnt/pass_through/0/emulated/0/Zcode $R/workspace 2>/dev/null\n"
+                  // 工作区挂载：三级回退，每一步都留下可判断的结果。
+                  // 原实现整条链 2>/dev/null，挂载失败完全无声——表现为「选择文件夹」报「无子目录」。
+                  //
+                  // 注意判据：Android 的 /storage 是 FUSE 挂载，`mountpoint -q` 对这类路径
+                  // 可能返回「非挂载点」，若据此再 bind 一次会把正常内容盖掉。
+                  // 因此先用「目录非空」判断是否已就绪，再退化为 mountpoint。
+                  + "WS_OK=0\n"
+                  + "if [ -n \"$(ls -A $R/workspace 2>/dev/null | head -1)\" ]; then\n"
+                  + "  echo WS_READY_EXISTING; WS_OK=1\n"
+                  + "elif mountpoint -q $R/workspace 2>/dev/null; then\n"
+                  + "  echo WS_MOUNTED_EMPTY; WS_OK=1\n"
+                  + "elif mount -o bind " + WORKSPACE_SRC + " $R/workspace 2>$F/ws-mount.err; then\n"
+                  + "  echo WS_MOUNTED_SDCARD; WS_OK=1\n"
+                  + "elif mount -o bind /mnt/pass_through/0/emulated/0/Zcode $R/workspace 2>>$F/ws-mount.err; then\n"
+                  + "  echo WS_MOUNTED_PASSTHROUGH; WS_OK=1\n"
+                  + "else\n"
+                  + "  echo WS_MOUNT_FAILED\n"
+                  + "  cat $F/ws-mount.err 2>/dev/null | head -3\n"
+                  + "fi\n"
+                  // 最终校验：标记成功但实际为空，说明挂载源本身是空的
+                  + "if [ \"$WS_OK\" = \"1\" ] && [ -z \"$(ls -A $R/workspace 2>/dev/null | head -1)\" ]; then echo WS_EMPTY; fi\n"
                   + "if [ -f $R/opt/zserver/bin/zserver.sh ]; then\n"
-                  + "  if ! pgrep -f \"entry-http\" >/dev/null 2>&1; then\n"
+                  // 用「端口是否在听」判定，而不是进程名：进程名匹配会被同名无关进程骗到，
+                  // 也会在服务僵死时误判为「已运行」而跳过重启（实测发生过）。
+                  + "  if ! (command -v ss >/dev/null && ss -ltn 2>/dev/null | grep -q ':3030 ') && ! (pgrep -f \"entry-http\" >/dev/null 2>&1); then\n"
                   + "    nohup chroot $R /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
                   + " HOME=/root TERM=xterm LANG=C.UTF-8 /opt/zserver/bin/zserver.sh"
                   + " > $F/zserver.log 2>&1 &\n"
-                  + "  fi\n"
+                  + "    echo ZSERVER_STARTED\n"
+                  + "  else echo ZSERVER_RUNNING; fi\n"
                   + "else echo NO_ZSERVER; fi\n"
-                  + "if ! pgrep -f \"bin/bridge.cjs\" >/dev/null 2>&1; then\n"
+                  + "if ! pgrep -f \"bin/bridge[.]cjs\" >/dev/null 2>&1; then\n"
                   + "  nohup chroot $R /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
                   + " HOME=/root TERM=xterm LANG=C.UTF-8 /opt/zbox/bin/zbox-bridge.sh"
                   + " > $F/bridge.log 2>&1 &\n"
-                  + "fi\n"
+                  + "  echo BRIDGE_STARTED\n"
+                  + "else echo BRIDGE_RUNNING; fi\n"
                   + "echo BOOT_SCRIPT_DONE\n");
             String r2 = su(boot);
             if (!r2.contains("BOOT_SCRIPT_DONE")) { fail("boot 失败\n" + r2); return; }
@@ -170,6 +195,13 @@ public class MainActivity extends Activity {
             if (r2.contains("L2_INSTALLED")) log("Layer2 安装完成");
             if (r2.contains("L3_INSTALLED")) log("Layer3（官方 server+UI）安装完成");
             if (r2.contains("NO_ZSERVER")) log("提示：未找到官方 server 层，仅桥接模式");
+            // 工作区挂载结果（原先静默，导致「选择文件夹」无子目录却查不到原因）
+            if (r2.contains("WS_READY_EXISTING")) log("工作区已就绪（沿用既有挂载）");
+            else if (r2.contains("WS_MOUNTED_SDCARD")) log("工作区已挂载（sdcard）");
+            else if (r2.contains("WS_MOUNTED_PASSTHROUGH")) log("工作区已挂载（passthrough）");
+            else if (r2.contains("WS_MOUNTED_EMPTY")) log("工作区挂载点存在但内容为空");
+            else if (r2.contains("WS_MOUNT_FAILED")) log("⚠ 工作区挂载失败，「选择项目」将不可用");
+            if (r2.contains("WS_EMPTY")) log("⚠ 工作区为空（挂载源无内容），选文件夹会是空的");
 
             // 3) 等官方 server（3030）就绪；桥（32123）作兜底
             log("等待官方 UI server (127.0.0.1:3030)…");
