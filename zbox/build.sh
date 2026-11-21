@@ -23,8 +23,15 @@ if [ ! -f "$AJ" ]; then
 fi
 
 echo "== aapt2 link…"
+# res/ 存在时先编译成 .flat 再链入（network_security_config 等需要）
+RES_ARG=""
+if [ -d "$P/res" ]; then
+  rm -rf "$W/res-compiled"; mkdir -p "$W/res-compiled"
+  aapt2 compile --dir "$P/res" -o "$W/res-compiled"
+  RES_ARG=$(ls "$W/res-compiled"/*.flat 2>/dev/null | sed 's|^|-R |' | tr '\n' ' ')
+fi
 aapt2 link -o "$W/base.apk" -I "$AJ" \
-  --manifest "$P/AndroidManifest.xml" -A "$P/assets" \
+  --manifest "$P/AndroidManifest.xml" -A "$P/assets" $RES_ARG \
   --min-sdk-version 26 --target-sdk-version 28
 
 echo "== 单元测试（纯逻辑，失败即中止）=="

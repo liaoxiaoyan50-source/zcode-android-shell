@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  ZBox 只需要对本机回环地址使用明文 HTTP：
+    127.0.0.1:3030  官方 Web UI
+    127.0.0.1:32123 bridge
+  原先 manifest 用 android:usesCleartextTraffic="true" 全局放开，
+  意味着 WebView 里加载的任何远程页面也可以走明文，没必要地放大了攻击面。
+  改为仅对 localhost / 127.0.0.1 例外，其余强制 TLS。
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+</network-security-config>
