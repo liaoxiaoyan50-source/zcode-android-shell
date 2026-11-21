@@ -1,7 +1,12 @@
-#!/data/data/com.termux/files/usr/bin/bash
-# ZBox on-device APK 构建（Termux: aapt2 + javac + d8 + apksigner）
+#!/bin/sh
+# ZBox on-device APK 构建（aapt2 + javac + d8 + apksigner）
+#
+# 路径不再写死：P 取自本脚本所在目录，因此无论工程放在
+# /storage/emulated/0/Zcode/zbox 还是别处都能用。
+# 原实现 P=/storage/emulated/0/Zcode/zbox，在非设备环境运行时
+# 会因 mkdir -p 凭空创建整棵目录树并往里下载 132MB android.jar。
 set -e
-P=/storage/emulated/0/Zcode/zbox
+P=$(cd "$(dirname "$0")" && pwd)
 W=$P/.build
 KS_KEEP=$P/zbox.keystore
 AJ="$W/android.jar"
@@ -36,17 +41,32 @@ echo "== 合成 APK…"
 jar uf "$W/base.apk" -C "$W/dex" classes.dex
 
 echo "== 签名…"
+# 签名口令不再硬编码：优先读环境变量，未设置时回退到本地文件
+# （.zbox-signing 已在 .gitignore 中排除，避免口令进入版本库）
+SIGN_STORE_PASS="${ZBOX_STORE_PASS:-}"
+SIGN_KEY_PASS="${ZBOX_KEY_PASS:-$SIGN_STORE_PASS}"
+if [ -z "$SIGN_STORE_PASS" ] && [ -f "$P/.zbox-signing" ]; then
+  . "$P/.zbox-signing"
+  SIGN_STORE_PASS="${ZBOX_STORE_PASS:-}"
+  SIGN_KEY_PASS="${ZBOX_KEY_PASS:-$SIGN_STORE_PASS}"
+fi
+if [ -z "$SIGN_STORE_PASS" ]; then
+  echo "错误：未提供签名口令。请设置 ZBOX_STORE_PASS 环境变量，" >&2
+  echo "      或在 $P/.zbox-signing 中定义 ZBOX_STORE_PASS=...（该文件不入库）" >&2
+  exit 1
+fi
 KS="$W/zbox.keystore"
 if [ ! -f "$KS" ] && [ -f "$KS_KEEP" ]; then
   cp "$KS_KEEP" "$KS"
 fi
 if [ ! -f "$KS" ]; then
-  keytool -genkeypair -keystore "$KS" -alias zbox -storepass zbox123456 \
-    -keypass zbox123456 -keyalg RSA -keysize 2048 -validity 10000 \
+  keytool -genkeypair -keystore "$KS" -alias zbox -storepass "$SIGN_STORE_PASS" \
+    -keypass "$SIGN_KEY_PASS" -keyalg RSA -keysize 2048 -validity 10000 \
     -dname "CN=ZBox Debug,O=ZBox,C=CN"
   cp "$KS" "$KS_KEEP"
 fi
-apksigner sign --ks "$KS" --ks-pass pass:zbox123456 --ks-key-alias zbox \
+apksigner sign --ks "$KS" --ks-pass "pass:$SIGN_STORE_PASS" --ks-key-alias zbox \
+  --key-pass "pass:$SIGN_KEY_PASS" \
   --out "$P/zbox-debug.apk" "$W/base.apk"
 apksigner verify --print-certs "$P/zbox-debug.apk" | head -3
 echo "APK=$P/zbox-debug.apk"

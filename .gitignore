@@ -41,3 +41,5 @@ build/
 .DS_Store
 *.log
 node_modules/
+# 签名口令（不入库）
+.zbox-signing

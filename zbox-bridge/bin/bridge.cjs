@@ -22,6 +22,7 @@ const state = {
   sessions: new Map(),           // sessionId -> {model, mode}
   currentSession: null,
   subscribed: new Set(),         // 已建立 session/subscribe 的会话
+  authCache: null,               // {at, value} 授权探测结果缓存
   running: false,
   loginChild: null, authed: false,
   events: [], clients: new Set(), seq: 0,
@@ -350,26 +351,33 @@ if (process.env.ZBOX_BRIDGE_HEARTBEAT === '1') {
   setInterval(() => { try { fs.appendFileSync(crashLog, 'HB pid=' + process.pid + '\n'); } catch (_) {} }, 30000);
 }
 
-// 与官方 server 对齐的授权探测：向 agent 询问当前可用模型列表。
-// 官方 UI 判断「能否开始对话」用的就是 provider-settings/模型可用性，
-// 而不是凭据文件是否存在。这里用 session/create 返回的 model.available 作为真值。
+// 与官方 server 对齐的授权探测：向 agent 询问当前可用模型。
+// 官方 UI 判断「能否开始对话」用的是模型可用性，不是凭据文件是否存在。
+//
+// 重要：必须复用 ensureSession，不能另起一个 session/create——
+// 否则会与正常发送流程争抢 agent 状态，实测导致 session 创建挂起、seq 卡住。
+// 结果缓存 5s，避免前端每 3s 轮询时反复打 RPC。
+const AUTH_CACHE_MS = 5000;
 async function probeAuthStatus() {
   const credentialsPresent = credentialsFileExists();
+  const now = Date.now();
+  if (state.authCache && (now - state.authCache.at) < AUTH_CACHE_MS) {
+    return { ...state.authCache.value, credentialsPresent };
+  }
   let modelsAvailable = 0;
   try {
-    const r = await rpc('session/create', {
-      workspace: { workspacePath: WORKSPACE, workspaceKey: WORKSPACE },
-    }, 20000);
-    const id = r.session ? r.session.sessionId : r.sessionId;
-    if (id) state.currentSession = id;
-    const avail = (r.model && Array.isArray(r.model.available)) ? r.model.available : [];
-    modelsAvailable = avail.length;
+    const sid = await ensureSession();
+    if (sid) {
+      const r = await rpc('session/read', { sessionId: sid }, 15000);
+      const avail = (r && r.model && Array.isArray(r.model.available)) ? r.model.available : [];
+      modelsAvailable = avail.length;
+    }
   } catch (_) {
-    // 探测失败不等于「已授权」，保守返回 false
     modelsAvailable = 0;
   }
-  // 判定：有可用模型才算真正可用；仅文件存在只能说明「登录过」
-  return { authed: modelsAvailable > 0, modelsAvailable, credentialsPresent };
+  const value = { authed: modelsAvailable > 0, modelsAvailable };
+  state.authCache = { at: now, value };
+  return { ...value, credentialsPresent };
 }
 
 function credentialsFileExists() {
