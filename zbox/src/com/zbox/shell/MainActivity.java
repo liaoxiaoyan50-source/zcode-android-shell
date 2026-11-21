@@ -166,12 +166,23 @@ public class MainActivity extends Activity {
             if (!l1ok) {
                 log("解压 Layer1（ubuntu rootfs，约 400M，请稍候）…");
                 File t1 = new File(filesDir, "layer1.tar.gz");
+                // 复制前先确认空间：assets 里已有一份 120MB，再拷一份是 240MB 峰值
+                long need = assetSize("layer1.tar.gz");
+                long free = t1.getParentFile().getUsableSpace();
+                log("Layer1 需要 " + (need / 1024 / 1024) + "MB，可用 " + (free / 1024 / 1024) + "MB");
+                if (need > 0 && free < need * 12 / 10) {
+                    fail("内部存储空间不足：需约 " + (need * 12 / 10 / 1024 / 1024)
+                            + "MB，当前可用 " + (free / 1024 / 1024) + "MB");
+                    return;
+                }
                 copyAsset("layer1.tar.gz", t1);
                 String e1 = writeScript("zextract1.sh",
                         "mkdir -p %R% && tar -xzf %F%/layer1.tar.gz -C %R% && echo EXTRACT1_OK\n");
                 String r1 = su(e1);
                 if (!r1.contains("EXTRACT1_OK")) { fail("Layer1 解压失败\n" + r1); return; }
-                log("Layer1 完成");
+                // 解压成功后删除临时 tar：原先从不删除，长期白占 120MB
+                if (t1.delete()) log("Layer1 完成（已清理临时包）");
+                else log("Layer1 完成（临时包删除失败：" + t1 + "）");
             } else log("Layer1 已就绪");
 
             // 2) boot: 挂载 + Layer2/Layer3（缺则从工作区取）+ 拉起 zserver 与 bridge
@@ -312,13 +323,32 @@ public class MainActivity extends Activity {
     }
 
     boolean httpOk(String url, int timeoutMs) {
+        HttpURLConnection c = null;
         try {
-            HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+            c = (HttpURLConnection) new URL(url).openConnection();
             c.setConnectTimeout(timeoutMs);
             c.setReadTimeout(timeoutMs);
             return c.getResponseCode() == 200;
         } catch (Exception e) {
             return false;
+        } finally {
+            // 原先不 disconnect，启动阶段最多轮询 90 次，连接会堆积
+            if (c != null) c.disconnect();
+        }
+    }
+
+    /** 读取 assets 中某文件大小（用于复制前估算空间），失败返回 -1。
+     *  注意：不能用 InputStream.available()，它只返回「可无阻塞读取的字节数」，
+     *  对压缩流往往远小于真实大小，会导致空间校验形同虚设。 */
+    long assetSize(String name) {
+        try (InputStream in = getAssets().open(name)) {
+            long total = 0;
+            byte[] buf = new byte[1 << 16];
+            int n;
+            while ((n = in.read(buf)) > 0) total += n;
+            return total;
+        } catch (Exception e) {
+            return -1;
         }
     }
 
