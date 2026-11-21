@@ -21,6 +21,7 @@ const state = {
   pending: new Map(),            // id -> {resolve, reject, timer}
   sessions: new Map(),           // sessionId -> {model, mode}
   currentSession: null,
+  subscribed: new Set(),         // 已建立 session/subscribe 的会话
   running: false,
   loginChild: null, authed: false,
   events: [], clients: new Set(), seq: 0,
@@ -147,7 +148,17 @@ function handleSessionEvent(ev) {
   else if (type === 'turn.failed') {
     state.running = false;
     const err = p.error || {};
-    pushEvent({ src: 'session', phase: 'failed', error: (err.message || '').slice(0, 300), detail: (err.detail || '').slice(0, 400) });
+    // 官方 turn.failed 的 error 带 code/message/detail，例如
+    // {code:"CONFIGURATION_ERROR", message:"Select a model before continuing"}
+    // 原实现只透传 message/detail，丢掉 code，用户无法区分「没选模型」和「网络失败」。
+    pushEvent({
+      src: 'session',
+      phase: 'failed',
+      code: (err.code || '').slice(0, 60),
+      error: (err.message || '').slice(0, 300),
+      detail: (err.detail || err.underlyingErrorMessage || '').slice(0, 400),
+      retryable: !!(err.attribution && err.attribution.retryable),
+    });
   }
   else if (/message|text|delta/i.test(type)) pushEvent({ src: 'session', kind: 'text', text: JSON.stringify(p).slice(0, 4000), type });
   else if (/tool/i.test(type)) pushEvent({ src: 'session', kind: 'tool', type, detail: JSON.stringify(p).slice(0, 1200) });
@@ -177,7 +188,33 @@ async function ensureSession() {
     throw e;
   }
   pushEvent({ src: 'bridge', phase: 'session_created', sessionId: state.currentSession, model: MODEL });
+  await subscribeSession(state.currentSession);
   return state.currentSession;
+}
+
+// 与官方 zserver 对齐：app-server **不会**主动推送 session/event，
+// 必须先调用 session/subscribe 建立订阅（deliveryKind 取值见官方
+// zcodeDeliveryKindSchema：desktop-continuous | web-remote-replayable）。
+// 缺少这一步时 turn.started / turn.completed / turn.failed 全部收不到，
+// UI 永远停在「思考中」，也永远看不到助手回复。
+async function subscribeSession(sessionId) {
+  if (!sessionId || state.subscribed.has(sessionId)) return;
+  try {
+    await rpc('session/subscribe', {
+      sessionId,
+      deliveryKind: 'desktop-continuous',
+      includeSnapshot: true,
+    }, 20000);
+    state.subscribed.add(sessionId);
+    pushEvent({ src: 'bridge', phase: 'subscribed', sessionId });
+  } catch (e) {
+    // 订阅失败不阻断发送，但必须让用户看见，否则又是静默降级
+    pushEvent({
+      src: 'bridge',
+      phase: 'subscribe_failed',
+      detail: String(e && e.message || e).slice(0, 200),
+    });
+  }
 }
 
 async function startTurn(prompt) {
