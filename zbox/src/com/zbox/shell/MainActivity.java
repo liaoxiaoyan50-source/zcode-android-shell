@@ -107,18 +107,9 @@ public class MainActivity extends Activity {
         return "exit=" + code + "\n" + outStr + (err.isEmpty() ? "" : "\n[err] " + err.trim());
     }
 
-    /** 读取文件末尾 maxBytes 字节（日志可能很大，全量读会 OOM；且报错在末尾） */
+    /** 读取文件末尾 maxBytes 字节（实现见 ZBoxUtil，便于单测） */
     static String readTail(File f, int maxBytes) {
-        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r")) {
-            long len = raf.length();
-            long start = Math.max(0, len - maxBytes);
-            raf.seek(start);
-            byte[] b = new byte[(int) (len - start)];
-            raf.readFully(b);
-            return (start > 0 ? "…(前略)\n" : "") + new String(b, StandardCharsets.UTF_8);
-        } catch (Exception e) {
-            return "";
-        }
+        return ZBoxUtil.readTail(f, maxBytes);
     }
 
     static byte[] readAll(InputStream in) throws Exception {
@@ -140,18 +131,11 @@ public class MainActivity extends Activity {
     /** 读取 assets/zbox.conf 的 KEY=VALUE 配置（缺项保留默认值） */
     void loadConfig() {
         try {
-            for (String line : readAsset("zbox.conf").split("\n")) {
-                String t = line.trim();
-                if (t.isEmpty() || t.startsWith("#")) continue;
-                int eq = t.indexOf('=');
-                if (eq <= 0) continue;
-                String k = t.substring(0, eq).trim(), v = t.substring(eq + 1).trim();
-                switch (k) {
-                    case "ZBOX_BRIDGE_PORT": BRIDGE_PORT = Integer.parseInt(v); break;
-                    case "ZSERVER_PORT": ZSERVER_PORT = Integer.parseInt(v); break;
-                    case "ZBOX_WORKSPACE_SRC": WORKSPACE_SRC = v; break;
-                }
-            }
+            java.util.Map<String, String> cfg = ZBoxUtil.parseConfig(readAsset("zbox.conf"));
+            BRIDGE_PORT = ZBoxUtil.intOr(cfg, "ZBOX_BRIDGE_PORT", BRIDGE_PORT);
+            ZSERVER_PORT = ZBoxUtil.intOr(cfg, "ZSERVER_PORT", ZSERVER_PORT);
+            String ws = cfg.get("ZBOX_WORKSPACE_SRC");
+            if (ws != null && !ws.isEmpty()) WORKSPACE_SRC = ws;
             log("配置：server=" + ZSERVER_PORT + " bridge=" + BRIDGE_PORT);
         } catch (Exception e) {
             log("配置读取失败，用默认值：" + e);
@@ -333,8 +317,7 @@ public class MainActivity extends Activity {
     }
 
     static String firstLine(String s) {
-        int i = s.indexOf('\n');
-        return (i < 0 ? s : s.substring(0, i)).trim();
+        return ZBoxUtil.firstLine(s);
     }
 
     void fail(final String msg) {
