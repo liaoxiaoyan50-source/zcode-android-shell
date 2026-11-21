@@ -57,7 +57,11 @@ export PORT=3030
 export ZCODE_SERVER_HOST=127.0.0.1
 export ZCODE_WEB_STATIC_ROOT=/opt/zserver/web
 export ZCODE_AGENT_SERVER_COMMAND=/opt/zbox/node/bin/node
-export ZCODE_AGENT_SERVER_ARGS_JSON='["/opt/zbox/runtime/zcode.cjs","app-server","--stdio"]'
+# 注意：本行位于外层 chroot sh -c '...' 的单引号内，内层若再写单引号会被
+# 宿主机 shell 直接剥掉，产物里变成 ARGS_JSON=[/opt/...,app-server,--stdio]
+# （非法 JSON，agent 起不来）。改用转义双引号：外层单引号内 \" 是字面量，
+# 写入文件后由 /bin/sh 解析得到合法 JSON。已用最小复现验证。
+export ZCODE_AGENT_SERVER_ARGS_JSON="[\"/opt/zbox/runtime/zcode.cjs\",\"app-server\",\"--stdio\"]"
 export ZCODE_DATA_BASE_DIR=/root/.zcode
 export ZCODE_STORAGE_DIR=/root/.zcode/storage
 export ZCODE_LOG_DIR=/root/.zcode/log
