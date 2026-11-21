@@ -134,11 +134,23 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** 写一个 root 侧脚本（占位符 %R%/%F% 由这里替换成真实路径） */
+    /** 读取 assets 中的文本文件（UTF-8） */
+    String readAsset(String name) throws Exception {
+        try (InputStream in = getAssets().open(name)) {
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+            return new String(bo.toByteArray(), StandardCharsets.UTF_8);
+        }
+    }
+
+    /** 写一个 root 侧脚本（占位符 %R%/%F%/%WS% 由这里替换成真实路径） */
     String writeScript(String name, String body) throws Exception {
         String real = body
                 .replace("%R%", rootfsDir.getAbsolutePath())
-                .replace("%F%", filesDir.getAbsolutePath());
+                .replace("%F%", filesDir.getAbsolutePath())
+                .replace("%WS%", WORKSPACE_SRC);
         File f = new File(filesDir, name);
         try (FileOutputStream fo = new FileOutputStream(f)) { fo.write(real.getBytes(StandardCharsets.UTF_8)); }
         if (!f.setReadable(true, false)) log("warn: setReadable failed " + name);
@@ -151,10 +163,7 @@ public class MainActivity extends Activity {
     void bootstrap() {
         try {
             // 0) root 检查
-            String check = writeScript("zcheck.sh",
-                    "id; echo ---; [ -f %R%/etc/os-release ] && echo L1_OK || echo L1_MISSING; "
-                  + "[ -f %R%/opt/zbox/bin/zbox-bridge.sh ] && echo L2_OK || echo L2_MISSING; "
-                  + "pgrep -f bridge[.]cjs >/dev/null 2>&1 && echo BRIDGE_UP || echo BRIDGE_DOWN\n");
+            String check = writeScript("zcheck.sh", readAsset("zcheck.sh"));
             String r0 = su(check);
             log("root: " + firstLine(r0));
             if (!r0.contains("uid=0")) { fail("未获得 root（chroot 必需）\n" + r0); return; }
@@ -176,8 +185,7 @@ public class MainActivity extends Activity {
                     return;
                 }
                 copyAsset("layer1.tar.gz", t1);
-                String e1 = writeScript("zextract1.sh",
-                        "mkdir -p %R% && tar -xzf %F%/layer1.tar.gz -C %R% && echo EXTRACT1_OK\n");
+                String e1 = writeScript("zextract1.sh", readAsset("zextract1.sh"));
                 String r1 = su(e1);
                 if (!r1.contains("EXTRACT1_OK")) { fail("Layer1 解压失败\n" + r1); return; }
                 // 解压成功后删除临时 tar：原先从不删除，长期白占 120MB
@@ -187,61 +195,9 @@ public class MainActivity extends Activity {
 
             // 2) boot: 挂载 + Layer2/Layer3（缺则从工作区取）+ 拉起 zserver 与 bridge
             log("挂载 + 启动官方 server…");
-            String boot = writeScript("zboot.sh",
-                    "R=%R%\nF=%F%\n"
-                  + "mountpoint -q $R/dev  2>/dev/null || mount -o bind /dev $R/dev\n"
-                  + "mountpoint -q $R/proc || mount -t proc proc $R/proc\n"
-                  + "mountpoint -q $R/sys  || mount -t sysfs sys $R/sys\n"
-                  + "if [ ! -f $R/opt/zbox/bin/zbox-bridge.sh ]; then\n"
-                  + "  if [ -f " + WORKSPACE_SRC + "/layer2.tar.gz ]; then\n"
-                  + "    mkdir -p $R/opt\n"
-                  + "    tar -xzf " + WORKSPACE_SRC + "/layer2.tar.gz -C $R && echo L2_INSTALLED\n"
-                  + "  else echo L2_NOT_FOUND; fi\n"
-                  + "fi\n"
-                  + "if [ ! -f $R/opt/zserver/bin/zserver.sh ]; then\n"
-                  + "  if [ -f " + WORKSPACE_SRC + "/layer3.tar.gz ]; then\n"
-                  + "    tar -xzf " + WORKSPACE_SRC + "/layer3.tar.gz -C $R && echo L3_INSTALLED\n"
-                  + "  else echo L3_NOT_FOUND; fi\n"
-                  + "fi\n"
-                  + "mkdir -p " + WORKSPACE_SRC + " $R/workspace 2>/dev/null\n"
-                  // 工作区挂载：三级回退，每一步都留下可判断的结果。
-                  // 原实现整条链 2>/dev/null，挂载失败完全无声——表现为「选择文件夹」报「无子目录」。
-                  //
-                  // 注意判据：Android 的 /storage 是 FUSE 挂载，`mountpoint -q` 对这类路径
-                  // 可能返回「非挂载点」，若据此再 bind 一次会把正常内容盖掉。
-                  // 因此先用「目录非空」判断是否已就绪，再退化为 mountpoint。
-                  + "WS_OK=0\n"
-                  + "if [ -n \"$(ls -A $R/workspace 2>/dev/null | head -1)\" ]; then\n"
-                  + "  echo WS_READY_EXISTING; WS_OK=1\n"
-                  + "elif mountpoint -q $R/workspace 2>/dev/null; then\n"
-                  + "  echo WS_MOUNTED_EMPTY; WS_OK=1\n"
-                  + "elif mount -o bind " + WORKSPACE_SRC + " $R/workspace 2>$F/ws-mount.err; then\n"
-                  + "  echo WS_MOUNTED_SDCARD; WS_OK=1\n"
-                  + "elif mount -o bind /mnt/pass_through/0/emulated/0/Zcode $R/workspace 2>>$F/ws-mount.err; then\n"
-                  + "  echo WS_MOUNTED_PASSTHROUGH; WS_OK=1\n"
-                  + "else\n"
-                  + "  echo WS_MOUNT_FAILED\n"
-                  + "  cat $F/ws-mount.err 2>/dev/null | head -3\n"
-                  + "fi\n"
-                  // 最终校验：标记成功但实际为空，说明挂载源本身是空的
-                  + "if [ \"$WS_OK\" = \"1\" ] && [ -z \"$(ls -A $R/workspace 2>/dev/null | head -1)\" ]; then echo WS_EMPTY; fi\n"
-                  + "if [ -f $R/opt/zserver/bin/zserver.sh ]; then\n"
-                  // 用「端口是否在听」判定，而不是进程名：进程名匹配会被同名无关进程骗到，
-                  // 也会在服务僵死时误判为「已运行」而跳过重启（实测发生过）。
-                  + "  if ! (command -v ss >/dev/null && ss -ltn 2>/dev/null | grep -q ':3030 ') && ! (pgrep -f \"entry-http\" >/dev/null 2>&1); then\n"
-                  + "    nohup chroot $R /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-                  + " HOME=/root TERM=xterm LANG=C.UTF-8 /opt/zserver/bin/zserver.sh"
-                  + " > $F/zserver.log 2>&1 &\n"
-                  + "    echo ZSERVER_STARTED\n"
-                  + "  else echo ZSERVER_RUNNING; fi\n"
-                  + "else echo NO_ZSERVER; fi\n"
-                  + "if ! pgrep -f \"bin/bridge[.]cjs\" >/dev/null 2>&1; then\n"
-                  + "  nohup chroot $R /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-                  + " HOME=/root TERM=xterm LANG=C.UTF-8 /opt/zbox/bin/zbox-bridge.sh"
-                  + " > $F/bridge.log 2>&1 &\n"
-                  + "  echo BRIDGE_STARTED\n"
-                  + "else echo BRIDGE_RUNNING; fi\n"
-                  + "echo BOOT_SCRIPT_DONE\n");
+            // 引导脚本从 assets 读取，不再拼接 Java 字符串：
+            // 原先 30 行 shell 内嵌在 Java 里，改一个引号就要重编译 APK 才能验证。
+            String boot = writeScript("zboot.sh", readAsset("zboot.sh"));
             String r2 = su(boot);
             if (!r2.contains("BOOT_SCRIPT_DONE")) { fail("boot 失败\n" + r2); return; }
             if (r2.contains("L2_NOT_FOUND")) { fail("缺少 layer2.tar.gz（放到 " + WORKSPACE_SRC + "）"); return; }
