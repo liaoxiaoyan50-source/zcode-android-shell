@@ -15,6 +15,8 @@ const RUNTIME = process.env.ZBOX_RUNTIME || '/opt/zbox/runtime/zcode.cjs';
 const NODE_BIN = process.env.ZBOX_NODE || '/opt/zbox/node/bin/node';
 const MODEL = process.env.ZBOX_MODEL || ''; // "providerId/modelId"，可选
 const MAX_EVENTS = 800;
+// 登录流程最长等待时间（官方 CLI 轮询默认也在这个量级）
+const LOGIN_TIMEOUT_MS = 10 * 60 * 1000;
 
 const state = {
   proc: null, rl: null, ready: false, nextId: 1,
@@ -24,7 +26,7 @@ const state = {
   subscribed: new Set(),         // 已建立 session/subscribe 的会话
   authCache: null,               // {at, value} 授权探测结果缓存
   running: false,
-  loginChild: null, authed: false,
+  loginChild: null, loginTimer: null, authed: false,
   events: [], clients: new Set(), seq: 0,
   history: [],                   // {role, text}
 };
@@ -340,23 +342,59 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'POST' && url.pathname === '/login') {
+    // 先清理已退出的子进程引用：Node 的 ChildProcess 在 exit 后 kill 是无效信号，
+    // 但若 exit 回调因任何原因未跑到（例如进程被 kill -9），loginChild 会永久非空，
+    // 后续 /login 全部被 409 挡住，而 /cancel 又没有入口 —— 实测出现过双 login 进程。
+    if (state.loginChild && state.loginChild.exitCode !== null) {
+      state.loginChild = null;
+    }
     if (state.loginChild) { res.writeHead(409); return res.end('{"error":"login in progress"}'); }
     const lc = spawn(NODE_BIN, [RUNTIME, 'login', '--no-browser'], { cwd: WORKSPACE, env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
     state.loginChild = lc;
+    // 超时兜底：登录流程最长 10 分钟，超时主动终止，避免进程永久挂着占资源
+    const loginTimer = setTimeout(() => {
+      pushEvent({ src: 'login', phase: 'timeout' });
+      try { lc.kill('SIGTERM'); } catch (_) {}
+      setTimeout(() => { try { lc.kill('SIGKILL'); } catch (_) {} }, 3000);
+    }, LOGIN_TIMEOUT_MS);
+    state.loginTimer = loginTimer;
+
+    let gotUrl = false;
     lc.stdout.on('data', (d) => {
       const m = String(d).match(/https:\/\/[^\s]*(z\.ai|bigmodel)[^\s]*/);
-      if (m) pushEvent({ src: 'login', phase: 'url', url: m[0] });
+      if (m) { gotUrl = true; pushEvent({ src: 'login', phase: 'url', url: m[0] }); }
     });
     lc.stderr.on('data', (d) => pushEvent({ src: 'login', detail: String(d).slice(0, 300) }));
-    lc.on('exit', (code) => {
+    lc.on('error', (e) => {
+      clearTimeout(loginTimer);
       state.loginChild = null;
-      state.authed = code === 0;
-      pushEvent({ src: 'login', phase: code === 0 ? 'success' : 'failed', code });
-      // 登录成功后重开协议服务器（拿到新凭据）
-      if (code === 0 && state.proc) { try { state.proc.kill(); } catch (_) {} }
+      pushEvent({ src: 'login', phase: 'failed', detail: String(e && e.message || e).slice(0, 200) });
+    });
+    lc.on('exit', (code) => {
+      clearTimeout(loginTimer);
+      state.loginChild = null;
+      state.loginTimer = null;
+      // 只有拿到过 URL 才谈得上「登录成功/失败」；否则是启动就挂了
+      const phase = code === 0 ? 'success' : (gotUrl ? 'failed' : 'error');
+      pushEvent({ src: 'login', phase, code });
+      // 登录成功后通知前端刷新授权状态（缓存要失效，否则仍显示 false）
+      if (code === 0) {
+        state.authCache = null;
+        if (state.proc) { try { state.proc.kill(); } catch (_) {} }
+      }
     });
     res.writeHead(200, { 'Content-Type': 'application/json' });
     return res.end('{"ok":true,"pending":true}');
+  }
+
+  // 取消登录：原实现没有该入口，用户点了登录就只能等超时
+  if (req.method === 'POST' && url.pathname === '/login/cancel') {
+    if (!state.loginChild) { res.writeHead(200); return res.end('{"ok":true,"pending":false}'); }
+    try { state.loginChild.kill('SIGTERM'); } catch (_) {}
+    if (state.loginTimer) { clearTimeout(state.loginTimer); state.loginTimer = null; }
+    state.loginChild = null;
+    pushEvent({ src: 'login', phase: 'cancelled' });
+    res.writeHead(200); return res.end('{"ok":true,"pending":false}');
   }
 
   if (url.pathname === '/auth') {
