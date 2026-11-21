@@ -27,9 +27,16 @@ aapt2 link -o "$W/base.apk" -I "$AJ" \
   --manifest "$P/AndroidManifest.xml" -A "$P/assets" \
   --min-sdk-version 26 --target-sdk-version 28
 
+echo "== 单元测试（纯逻辑，失败即中止）=="
+if [ -x "$P/test/run-tests.sh" ]; then
+  sh "$P/test/run-tests.sh"
+else
+  echo "跳过（未找到 test/run-tests.sh）"
+fi
+
 echo "== javac…"
 javac --release 8 -classpath "$AJ" -d "$W/classes" \
-  "$P/src/com/zbox/shell/MainActivity.java" 2>&1 | grep -v "^warning" | grep -v "^注:" || true
+  "$P/src/com/zbox/shell/ZBoxUtil.java" "$P/src/com/zbox/shell/MainActivity.java" 2>&1 | grep -v "^warning" | grep -v "^注:" || true
 [ -f "$W/classes/com/zbox/shell/MainActivity.class" ] || { echo "javac 未产出 class"; exit 1; }
 
 echo "== d8…"
