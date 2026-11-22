@@ -69,18 +69,22 @@ install_layer layer2.ver layer2.tar.gz L2
 install_layer layer3.ver layer3.tar.gz L3
 
 # ---------- 4. 工作区挂载 ----------
+# workspace = 整个内部存储（/storage/emulated/0 的底层真实路径 /data/media/0），
+# 不是某个子文件夹——官方 UI 的「选择项目」据此能看到手机里所有文件夹
+# （Download/DCIM/Zcode…），任意文件夹都能选为项目根。
+#
 # 判据说明：Android 的 /storage 是 FUSE 挂载，`mountpoint -q` 对这类路径
 # 可能返回「非挂载点」，若据此再 bind 一次会把正常内容盖掉。
 # 因此先用「目录非空」判断是否已就绪，再退化为 mountpoint。
 #
 # bind 源优先级（设备重启后 App 的 su 命名空间里 FUSE 的 /storage 与
 # /mnt/pass_through 都可能不可见——实测重启后 workspace bind 计数=0，
-# 「内部存储没挂载」的根因），而 /data/media/0/Zcode 是 /storage/emulated/0
-# 的底层真实路径，root 在任何命名空间都可见，故列为首选：
-#   1) /data/media/0/Zcode            底层真实路径（首选）
+# 「内部存储没挂载」的根因），而 /data/media/0 是底层真实路径，root 在
+# 任何命名空间都可见，故列为首选：
+#   1) /data/media/0                  内部存储底层真实路径（首选）
 #   2) $WS                            conf 配置的工作区（FUSE 视图）
-#   3) /mnt/pass_through/0/emulated/0/Zcode
-mkdir -p /data/media/0/Zcode $WS $R/workspace 2>/dev/null
+#   3) /mnt/pass_through/0/emulated/0 passthrough 视图
+mkdir -p /data/media/0 $WS $R/workspace 2>/dev/null
 WS_OK=0
 if [ -n "$(ls -A $R/workspace 2>/dev/null | head -1)" ]; then
   # 目录非空：无论是否挂载点，都已可用
@@ -91,11 +95,11 @@ else
   if mountpoint -q $R/workspace 2>/dev/null; then
     umount $R/workspace 2>/dev/null || umount -l $R/workspace 2>/dev/null || true
   fi
-  if mount -o bind /data/media/0/Zcode $R/workspace 2>>$F/ws-mount.err; then
+  if mount -o bind /data/media/0 $R/workspace 2>>$F/ws-mount.err; then
     echo WS_MOUNTED_MEDIA; WS_OK=1
   elif mount -o bind $WS $R/workspace 2>>$F/ws-mount.err; then
     echo WS_MOUNTED_SDCARD; WS_OK=1
-  elif mount -o bind /mnt/pass_through/0/emulated/0/Zcode $R/workspace 2>>$F/ws-mount.err; then
+  elif mount -o bind /mnt/pass_through/0/emulated/0 $R/workspace 2>>$F/ws-mount.err; then
     echo WS_MOUNTED_PASSTHROUGH; WS_OK=1
   else
     echo WS_MOUNT_FAILED
