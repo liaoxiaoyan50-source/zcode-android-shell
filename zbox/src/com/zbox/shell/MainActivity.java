@@ -241,6 +241,9 @@ public class MainActivity extends Activity {
             else if (r2.contains("WS_MOUNTED_EMPTY")) log("工作区挂载点存在但内容为空");
             else if (r2.contains("WS_MOUNT_FAILED")) log("⚠ 工作区挂载失败，「选择项目」将不可用");
             if (r2.contains("WS_EMPTY")) log("⚠ 工作区为空（挂载源无内容），选文件夹会是空的");
+            // 伪终端自检：拿不到 ptmx 时终端只会报 forkpty failed，这里提前暴露
+            if (r2.contains("PTY_MISSING")) log("⚠ 伪终端不可用（终端将无法打开）");
+            else if (r2.contains("PTY_READY")) log("伪终端就绪");
 
             // 3) 等官方 server 就绪；桥作兜底
             log("等待官方 UI server (127.0.0.1:" + ZSERVER_PORT + ")…");

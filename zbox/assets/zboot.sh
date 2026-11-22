@@ -43,22 +43,24 @@ mountpoint -q $R/proc || mount -t proc proc $R/proc
 mountpoint -q $R/sys  || mount -t sysfs sys $R/sys
 
 # ---------- 1.1 伪终端（node-pty 依赖 /dev/ptmx + devpts） ----------
-# rootfs 的 /dev 常是 tmpfs（无 ptmx），或 devpts 挂载 ptmxmode=000。
-# 必须满足两点才能 forkpty：
-#   1) devpts 挂载（生成 slave 节点），ptmxmode 允许创建（非 000）
-#   2) /dev/ptmx 是 /dev/pts/ptmx 的符号链接（glibc 的 openpty 走这里）
-# 直接 mknod 会带上 app_data_file 上下文，被 SELinux 拒绝，不能用。
+# 实测结论（在 App 的 su 命名空间内验证）：
+#   - `mount -t devpts` 在此环境会失败（静默被吞，导致 ptmxmode 仍是 000）
+#   - 直接 mknod 出来的节点上下文是 app_data_file，SELinux 拒绝 forkpty
+#   - 唯一有效做法：把宿主真实 /dev/pts（内核已挂好的 devpts）bind 到 chroot
+#     再建 /dev/ptmx -> /dev/pts/ptmx 符号链接（glibc openpty 走这条）
 mkdir -p $R/dev/pts
-if ! mountpoint -q $R/dev/pts 2>/dev/null; then
-  mount -t devpts -o ptmxmode=0666 devpts $R/dev/pts 2>/dev/null \
-    || mount -o bind /dev/pts $R/dev/pts 2>/dev/null || true
+if ! ls $R/dev/pts/ptmx >/dev/null 2>&1; then
+  # 清掉可能存在的错误挂载（ptmxmode=000 或空 devpts）
+  mountpoint -q $R/dev/pts 2>/dev/null && umount $R/dev/pts 2>/dev/null
+  umount -l $R/dev/pts 2>/dev/null || true
+  # 首选：bind 宿主真实 devpts（可拿到 ptmx 且上下文为 devpts）
+  mount -o bind /dev/pts $R/dev/pts 2>>$F/pty.err \
+    || mount -t devpts -o ptmxmode=0666 devpts $R/dev/pts 2>>$F/pty.err || true
 fi
-# 若已挂载但 ptmxmode=000（禁止创建），卸了重挂
-if mount | grep -q "dev/pts.*ptmxmode=000"; then
-  umount $R/dev/pts 2>/dev/null || true
-  mount -t devpts -o ptmxmode=0666 devpts $R/dev/pts 2>/dev/null || true
-fi
-ln -sf /dev/pts/ptmx $R/dev/ptmx
+rm -f $R/dev/ptmx
+ln -s /dev/pts/ptmx $R/dev/ptmx
+# 自检：拿不到 ptmx 节点就明确报出来（否则终端只会报 forkpty failed）
+if [ -e $R/dev/pts/ptmx ]; then echo PTY_READY; else echo PTY_MISSING; fi
 
 # ---------- 2. Layer2（node + zcode + bridge）----------
 install_layer layer2.ver layer2.tar.gz L2
