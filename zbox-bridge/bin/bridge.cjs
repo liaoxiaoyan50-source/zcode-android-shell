@@ -51,6 +51,11 @@ function procStart() {
   state.proc.on('exit', (code) => {
     pushEvent({ src: 'bridge', phase: 'server_exit', code });
     state.proc = null; state.ready = false;
+    // 关键：agent 进程退出（登录成功 kill 重启 / 崩溃重启）后，旧会话在新进程里
+    // 已不存在。不清理的话 ensureSession 会继续返回 stale sessionId，
+    // 之后所有 /send 都 500，直到重启 App（登录后发消息必失败的根因之一）。
+    state.currentSession = null;
+    state.subscribed.clear();
     // 自动重启
     setTimeout(procStart, 1500);
   });
@@ -227,7 +232,11 @@ async function startTurn(prompt) {
   pushEvent({ src: 'bridge', phase: 'spawn', prompt: prompt.slice(0, 200) });
   state.history.push({ role: 'user', text: prompt });
   try {
-    return await rpc('session/send', { sessionId: sid, inputId: 'in_' + Date.now(), content: prompt });
+    // session/send 的回包语义是「受理回执」而不是「turn 完成」；turn 是否结束
+    // 由 session/event（turn.completed/failed）驱动。但 runtime 在部分路径上
+    // 会等整轮处理完才回包（实测有超过 120s 的长 turn），默认 120s 超时会把
+    // 「还在跑的 turn」误判成失败提前解锁。放宽到 30 分钟，超时视为真正卡死。
+    return await rpc('session/send', { sessionId: sid, inputId: 'in_' + Date.now(), content: prompt }, 30 * 60 * 1000);
   } catch (e) {
     // 关键：rpc 失败/超时后必须把 running 复位，否则 UI 永远停在「思考中」，
     // 且后续所有 /send 都会被 'turn in progress' 拒绝，直到进程重启。
@@ -249,11 +258,13 @@ async function startTurn(prompt) {
 // （DNS rebinding / 恶意页面），而 /send 能让 agent 在 root chroot 里执行命令。
 // 因此：
 //   1) CORS 不再回通配 *，只允许本地来源；
-//   2) 有副作用的接口要求一次性 token（启动时生成，经 /token 暴露给本机 UI）。
+//   2) 有副作用的接口要求 token（启动时由 App 生成、经环境注入，并同步进
+//      WebView 加载 URL 的 ?token=）；/token 免鉴权端点已移除——原先任何
+//      带 INTERNET 权限的本机 App 都能 GET /token 拿到常量 token 驱动 root agent。
 const LOCAL_ORIGIN_RE = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/;
 const BRIDGE_TOKEN = process.env.ZBOX_BRIDGE_TOKEN || require('crypto').randomBytes(16).toString('hex');
 // 只读且无副作用，允许免 token（前端每 3s 轮询，避免其被 CORS 预检拖慢）
-const PUBLIC_PATHS = new Set(['/status', '/auth', '/token']);
+const PUBLIC_PATHS = new Set(['/status', '/auth']);
 
 function readBody(req) {
   return new Promise((resolve) => {
@@ -266,8 +277,9 @@ function readBody(req) {
 function originAllowed(origin) {
   // 无 Origin 头：同源/非浏览器客户端（curl、WebView file://），放行
   if (!origin) return true;
-  // file:// 页面在 WebView 里 Origin 为 "null"
-  if (origin === 'null') return true;
+  // Origin:"null" 来自 file:// 或沙箱页面——本机任意恶意 App 都能构造，
+  // 不再放行（合法 UI 由 MainActivity 带 http 来源加载，不会出现 "null"）
+  if (origin === 'null') return false;
   return LOCAL_ORIGIN_RE.test(origin);
 }
 
@@ -293,10 +305,8 @@ const server = http.createServer(async (req, res) => {
 
   const url = new URL(req.url, `http://127.0.0.1:${PORT}`);
 
-  if (url.pathname === '/token') {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify({ token: BRIDGE_TOKEN }));
-  }
+  // /token 免鉴权端点已移除：token 由 App 生成、经 zboot 注入本进程环境，
+  // 并通过 WebView 加载 URL 的 ?token= 交给自家 UI。
 
   if (!tokenOk(req, url)) {
     res.writeHead(401, { 'Content-Type': 'application/json' });
@@ -320,8 +330,10 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end('{"ok":true}');
     } catch (e) {
-      state.running = false;
-      res.writeHead(500);
+      // 'turn in progress' 是守卫拒绝而非真实失败：此时另一个 turn 正在跑，
+      // 无条件复位 running 会把守卫打穿，让第三个 /send 并发进入同一会话。
+      if (String(e && e.message) !== 'turn in progress') state.running = false;
+      res.writeHead(409);
       return res.end(JSON.stringify({ error: String(e.message || e).slice(0, 300) }));
     }
   }

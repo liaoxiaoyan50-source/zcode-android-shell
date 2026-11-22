@@ -11,7 +11,12 @@
 set -e
 HERE=$(cd "$(dirname "$0")" && pwd)
 SRC=$(cd "$HERE/.." && pwd)
-JAVA_BIN=${JAVA_BIN:-/opt/jdk-17/bin}
+# JDK 发现：优先 JAVA_BIN 环境变量，否则取 PATH 上的 javac 所在目录。
+# 不再硬编码旧构建机路径（/opt/jdk-17 在本机不存在，曾导致 set -e 下整条构建中止）。
+if [ -z "$JAVA_BIN" ]; then
+  JAVAC=$(command -v javac 2>/dev/null) || { echo "javac 不在 PATH，设 JAVA_BIN 后重试"; exit 1; }
+  JAVA_BIN=$(dirname "$(readlink -f "$JAVAC")")
+fi
 OUT=$(mktemp -d)
 trap 'rm -rf "$OUT"' EXIT
 

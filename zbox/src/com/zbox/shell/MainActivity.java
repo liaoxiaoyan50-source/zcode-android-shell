@@ -7,6 +7,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.WebSettings;
@@ -27,8 +28,11 @@ import java.net.URL;
 
 /**
  * ZBox — ZCode 安卓壳。
- * 引导流程：root 检查 → 解压 Layer1(ubuntu rootfs, APK assets) → Layer2(node+zcode, sdcard/URL)
- * → root 挂载 + chroot 拉起 bridge.js → WebView 打开本机 UI。
+ * 引导流程：root 检查 → 解压 Layer1(ubuntu rootfs, APK assets) → Layer2(node+zcode+bridge)
+ *           → Layer3(官方 server+web UI，带版本戳自动重装)
+ *           → root 挂载 + chroot 拉起官方 server 与 bridge.cjs → WebView 打开官方 UI。
+ * 侧边栏切换：音量上键 —— 向 WebView 派发 Ctrl+B，
+ *             走官方 UI 的 toggleSidebar 快捷键处理器（CmdOrCtrl+b 全局绑定）。
  */
 public class MainActivity extends Activity {
     static final String TAG = "ZBox";
@@ -38,6 +42,9 @@ public class MainActivity extends Activity {
     String WORKSPACE_SRC = "/storage/emulated/0/Zcode";
     /** 单个 su 脚本的执行上限，超时即销毁进程 */
     static final long SU_TIMEOUT_MS = 300_000L;
+
+    /** bridge 鉴权 token：App 随机生成，随引导注入 bridge 环境 + WebView URL */
+    String bridgeToken;
 
     File filesDir, rootfsDir;
     FrameLayout root;
@@ -51,6 +58,7 @@ public class MainActivity extends Activity {
         rootfsDir = new File(filesDir, "rootfs");
         ui = new Handler(Looper.getMainLooper());
         loadConfig();
+        try { bridgeToken = ensureBridgeToken(); } catch (Exception e) { fail("token 生成失败: " + e); }
 
         root = new FrameLayout(this);
         root.setBackgroundColor(0xFF101418);
@@ -153,12 +161,26 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** 写一个 root 侧脚本（占位符 %R%/%F%/%WS% 由这里替换成真实路径） */
+    /** 读取或生成 bridge 鉴权 token（持久化在 filesDir，重装/重启保持一致） */
+    String ensureBridgeToken() throws Exception {
+        File f = new File(filesDir, "bridge-token");
+        if (f.exists()) {
+            byte[] b = readAll(new FileInputStream(f));
+            String t = new String(b, StandardCharsets.UTF_8).trim();
+            if (!t.isEmpty()) return t;
+        }
+        String t = java.util.UUID.randomUUID().toString().replace("-", "");
+        try (FileOutputStream fo = new FileOutputStream(f)) { fo.write(t.getBytes(StandardCharsets.UTF_8)); }
+        return t;
+    }
+
+    /** 写一个 root 侧脚本（占位符 %R%/%F%/%WS%/%TOKEN% 由这里替换成真实值） */
     String writeScript(String name, String body) throws Exception {
         String real = body
                 .replace("%R%", rootfsDir.getAbsolutePath())
                 .replace("%F%", filesDir.getAbsolutePath())
-                .replace("%WS%", WORKSPACE_SRC);
+                .replace("%WS%", WORKSPACE_SRC)
+                .replace("%TOKEN%", bridgeToken);
         File f = new File(filesDir, name);
         try (FileOutputStream fo = new FileOutputStream(f)) { fo.write(real.getBytes(StandardCharsets.UTF_8)); }
         if (!f.setReadable(true, false)) log("warn: setReadable failed " + name);
@@ -265,6 +287,14 @@ public class MainActivity extends Activity {
         // 所以只在官方 UI 模式下关闭。
         s.setAllowFileAccess(false);
         web.setWebViewClient(new WebViewClient());
+        // JS 控制台消息转发到 logcat（tag=ZBoxConsole）：官方 UI 的客户端侧报错
+        // （如归档点击未产生服务器请求时的异常）只有这里能看到
+        web.setWebChromeClient(new android.webkit.WebChromeClient() {
+            @Override public boolean onConsoleMessage(android.webkit.ConsoleMessage m) {
+                Log.w("ZBoxConsole", "[" + m.messageLevel() + "] " + m.message());
+                return true;
+            }
+        });
         web.setBackgroundColor(Color.parseColor("#101418"));
         root.removeAllViews();
         root.addView(web, new FrameLayout.LayoutParams(
@@ -275,15 +305,62 @@ public class MainActivity extends Activity {
             log("使用内置桥接界面");
             // android_asset 需要 file 访问能力，桥模式单独打开
             s.setAllowFileAccess(true);
-            web.loadUrl("file:///android_asset/www/index.html?port=" + BRIDGE_PORT);
+            // token 经加载 URL 注入（不再走 /token 免鉴权端点）
+            web.loadUrl("file:///android_asset/www/index.html?port=" + BRIDGE_PORT
+                    + "&token=" + bridgeToken);
         } else {
+            // 官方 UI 模式：侧边栏切换走 手势/音量上键（派发 Ctrl+B），
+            // 不再加悬浮按钮（官方 web 形态本身没有切换按钮——toggle 被门控在
+            // usesCustomCaptionArea = isWindowsDesktop || isLinuxDesktop）
             web.loadUrl("http://127.0.0.1:" + port + "/");
         }
+    }
+
+    /** 向 WebView 派发 Ctrl+B，触发官方 UI 的 toggleSidebar 快捷键（CmdOrCtrl+b 全局绑定） */
+    void dispatchToggleSidebar() {
+        if (web == null) return;
+        web.dispatchKeyEvent(new android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN,
+                android.view.KeyEvent.KEYCODE_CTRL_LEFT));
+        web.dispatchKeyEvent(new android.view.KeyEvent(0, 0, android.view.KeyEvent.ACTION_DOWN,
+                android.view.KeyEvent.KEYCODE_B, 0, android.view.KeyEvent.META_CTRL_ON));
+        web.dispatchKeyEvent(new android.view.KeyEvent(0, 0, android.view.KeyEvent.ACTION_UP,
+                android.view.KeyEvent.KEYCODE_B, 0, android.view.KeyEvent.META_CTRL_ON));
+        web.dispatchKeyEvent(new android.view.KeyEvent(android.view.KeyEvent.ACTION_UP,
+                android.view.KeyEvent.KEYCODE_CTRL_LEFT));
+    }
+
+    /** 音量上键 = 切换侧边栏（拦截，不再调音量）；音量下键保持原功能。
+     *  getRepeatCount()==0：长按会连发带 repeat 标记的 ACTION_DOWN，不过滤的话
+     *  侧栏会以键盘重复率高频来回切换。 */
+    @Override public boolean dispatchKeyEvent(android.view.KeyEvent event) {
+        if (event.getAction() == android.view.KeyEvent.ACTION_DOWN
+                && event.getKeyCode() == android.view.KeyEvent.KEYCODE_VOLUME_UP
+                && event.getRepeatCount() == 0
+                && web != null) {
+            dispatchToggleSidebar();
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
     }
 
     @Override public void onBackPressed() {
         if (web != null && web.canGoBack()) web.goBack();
         else super.onBackPressed();
+    }
+
+    /** 退出壳时回收 agent 子进程（zserver 保留：热启动快，agent 按需重生）。
+     *  审查实证：App 退出后 zserver+3 个 agent（约 514MB RSS）常驻不回收，
+     *  是内存耗尽事故的存量构成。 */
+    @Override protected void onDestroy() {
+        try {
+            if (rootfsDir.exists()) {
+                Process p = Runtime.getRuntime().exec(
+                        new String[]{"su", "-c", "pkill -f 'zcode.cjs app-server' 2>/dev/null"});
+                p.waitFor();
+            }
+        } catch (Exception ignored) {}
+        if (web != null) web.destroy();
+        super.onDestroy();
     }
 
     boolean httpOk(String url, int timeoutMs) {

@@ -35,7 +35,9 @@ aapt2 link -o "$W/base.apk" -I "$AJ" \
   --min-sdk-version 26 --target-sdk-version 28
 
 echo "== 单元测试（纯逻辑，失败即中止）=="
-if [ -x "$P/test/run-tests.sh" ]; then
+# 用 -f 判据而不是 -x：/storage/emulated 是 FUSE 挂载（noexec），所有文件
+# 都不报告执行位，[ -x ] 恒假曾让 31 项单测在设备构建里被静默跳过
+if [ -f "$P/test/run-tests.sh" ]; then
   sh "$P/test/run-tests.sh"
 else
   echo "跳过（未找到 test/run-tests.sh）"

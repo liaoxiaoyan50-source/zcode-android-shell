@@ -46,17 +46,14 @@
   <button id="stop" onclick="stop()">停止</button>
 </footer>
 <script>
-// bridge 端口由 MainActivity 通过 ?port= 传入（配置见 assets/zbox.conf），
-// 避免前端与 Java/脚本各写死一份导致静默失配
-const BRIDGE_PORT = new URLSearchParams(location.search).get('port') || '32123';
+// bridge 端口与 token 均由 MainActivity 通过加载 URL 的 query 注入
+// （端口见 assets/zbox.conf，token 由 App 随机生成并随引导注入 bridge 环境），
+// 前端不再从 /token 免鉴权端点获取——该端点已随安全加固移除
+const QS = new URLSearchParams(location.search);
+const BRIDGE_PORT = QS.get('port') || '32123';
 const BASE = 'http://127.0.0.1:' + BRIDGE_PORT;
-// bridge 启动时生成一次性 token，/token 免鉴权可读；此后所有写操作都要带上
-let BRIDGE_TOKEN = null;
-async function ensureToken() {
-  if (BRIDGE_TOKEN) return BRIDGE_TOKEN;
-  try { BRIDGE_TOKEN = (await (await fetch(BASE + '/token')).json()).token; } catch {}
-  return BRIDGE_TOKEN;
-}
+let BRIDGE_TOKEN = QS.get('token') || '';
+function ensureToken() { return BRIDGE_TOKEN; }
 // 统一出口：自动附加 X-Bridge-Token
 async function api(path, opts) {
   const tk = await ensureToken();
@@ -116,8 +113,11 @@ function onEvent(e) {
   lastSeq = seq;
   const src = ev.src || '', ph = ev.phase || '';
   if (src === 'bridge' && ph === 'spawn') add('sys', '▸ 已发送，agent 思考中…');
-  else if (src === 'bridge' && (ph === 'done' || ph === 'exit')) { add('sys', '▸ 本轮结束'); setRunning(false); refreshStatus(); }
-  else if (src === 'bridge' && ph === 'error') add('err', ev.detail || 'bridge 错误');
+  else if ((src === 'bridge' && (ph === 'done' || ph === 'exit' || ph === 'stopped'))
+           || (src === 'session' && ph === 'done')) { add('sys', '▸ 本轮结束'); setRunning(false); refreshStatus(); }
+  else if (src === 'bridge' && (ph === 'error' || ph === 'server_exit')) add('err', ev.detail || ('bridge 异常 code=' + (ev.code ?? '')));
+  else if (src === 'session' && ph === 'failed') add('err', (ev.code ? '[' + ev.code + '] ' : '') + (ev.error || 'turn 失败'));
+  else if (src === 'stderr' || src === 'server_stderr') { if (ev.detail) add('err', ev.detail.slice(0, 200)); }
   else if (src === 'login' && ph === 'url') {
     addHtml('sys', '请点击授权: <a style="color:#6ab7ff" href="' + ev.url + '">' + ev.url.slice(0, 60) + '…</a>');
     location.href = ev.url;
