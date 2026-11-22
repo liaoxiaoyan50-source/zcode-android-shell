@@ -42,6 +42,24 @@ mountpoint -q $R/dev  2>/dev/null || mount -o bind /dev $R/dev
 mountpoint -q $R/proc || mount -t proc proc $R/proc
 mountpoint -q $R/sys  || mount -t sysfs sys $R/sys
 
+# ---------- 1.1 伪终端（node-pty 依赖 /dev/ptmx + devpts） ----------
+# rootfs 的 /dev 常是 tmpfs（无 ptmx），或 devpts 挂载 ptmxmode=000。
+# 必须满足两点才能 forkpty：
+#   1) devpts 挂载（生成 slave 节点），ptmxmode 允许创建（非 000）
+#   2) /dev/ptmx 是 /dev/pts/ptmx 的符号链接（glibc 的 openpty 走这里）
+# 直接 mknod 会带上 app_data_file 上下文，被 SELinux 拒绝，不能用。
+mkdir -p $R/dev/pts
+if ! mountpoint -q $R/dev/pts 2>/dev/null; then
+  mount -t devpts -o ptmxmode=0666 devpts $R/dev/pts 2>/dev/null \
+    || mount -o bind /dev/pts $R/dev/pts 2>/dev/null || true
+fi
+# 若已挂载但 ptmxmode=000（禁止创建），卸了重挂
+if mount | grep -q "dev/pts.*ptmxmode=000"; then
+  umount $R/dev/pts 2>/dev/null || true
+  mount -t devpts -o ptmxmode=0666 devpts $R/dev/pts 2>/dev/null || true
+fi
+ln -sf /dev/pts/ptmx $R/dev/ptmx
+
 # ---------- 2. Layer2（node + zcode + bridge）----------
 install_layer layer2.ver layer2.tar.gz L2
 
@@ -63,18 +81,24 @@ install_layer layer3.ver layer3.tar.gz L3
 mkdir -p /data/media/0/Zcode $WS $R/workspace 2>/dev/null
 WS_OK=0
 if [ -n "$(ls -A $R/workspace 2>/dev/null | head -1)" ]; then
+  # 目录非空：无论是否挂载点，都已可用
   echo WS_READY_EXISTING; WS_OK=1
-elif mountpoint -q $R/workspace 2>/dev/null; then
-  echo WS_MOUNTED_EMPTY; WS_OK=1
-elif mount -o bind /data/media/0/Zcode $R/workspace 2>>$F/ws-mount.err; then
-  echo WS_MOUNTED_MEDIA; WS_OK=1
-elif mount -o bind $WS $R/workspace 2>>$F/ws-mount.err; then
-  echo WS_MOUNTED_SDCARD; WS_OK=1
-elif mount -o bind /mnt/pass_through/0/emulated/0/Zcode $R/workspace 2>>$F/ws-mount.err; then
-  echo WS_MOUNTED_PASSTHROUGH; WS_OK=1
 else
-  echo WS_MOUNT_FAILED
-  cat $F/ws-mount.err 2>/dev/null | head -3
+  # 目录为空：可能是未挂载，也可能是被挂成了空的底层（f2fs/tmpfs）。
+  # 不能只凭 mountpoint 就跳过，先卸掉空挂载再 bind。
+  if mountpoint -q $R/workspace 2>/dev/null; then
+    umount $R/workspace 2>/dev/null || umount -l $R/workspace 2>/dev/null || true
+  fi
+  if mount -o bind /data/media/0/Zcode $R/workspace 2>>$F/ws-mount.err; then
+    echo WS_MOUNTED_MEDIA; WS_OK=1
+  elif mount -o bind $WS $R/workspace 2>>$F/ws-mount.err; then
+    echo WS_MOUNTED_SDCARD; WS_OK=1
+  elif mount -o bind /mnt/pass_through/0/emulated/0/Zcode $R/workspace 2>>$F/ws-mount.err; then
+    echo WS_MOUNTED_PASSTHROUGH; WS_OK=1
+  else
+    echo WS_MOUNT_FAILED
+    cat $F/ws-mount.err 2>/dev/null | head -3
+  fi
 fi
 # 标记成功但实际为空 => 挂载源本身是空的
 if [ "$WS_OK" = "1" ] && [ -z "$(ls -A $R/workspace 2>/dev/null | head -1)" ]; then
