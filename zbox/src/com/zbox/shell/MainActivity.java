@@ -279,6 +279,10 @@ public class MainActivity extends Activity {
     void openWeb(final int readyPortArg) {
         int port = readyPortArg == 0 ? ZSERVER_PORT : readyPortArg;
         web = new WebView(this);
+        // 官方 web bundle 的 JS 响应头是 immutable（强缓存一年）。
+        // 我们给资源打过补丁后必须让 WebView 重新下载，否则旧文件会被一直复用。
+        // 这里在每次加载前清缓存；index.html 本身是 no-cache，清一次即可拿到最新 JS。
+        web.clearCache(true);
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
