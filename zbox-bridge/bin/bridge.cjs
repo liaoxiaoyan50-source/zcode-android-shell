@@ -3,6 +3,7 @@
 // WebView(APK) <-> SSE + POST <-> {id,method,params} <-> zbox app-server
 'use strict';
 const http = require('http');
+const crypto = require('crypto');
 const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
@@ -262,7 +263,14 @@ async function startTurn(prompt) {
 //      WebView 加载 URL 的 ?token=）；/token 免鉴权端点已移除——原先任何
 //      带 INTERNET 权限的本机 App 都能 GET /token 拿到常量 token 驱动 root agent。
 const LOCAL_ORIGIN_RE = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/;
-const BRIDGE_TOKEN = process.env.ZBOX_BRIDGE_TOKEN || require('crypto').randomBytes(16).toString('hex');
+const BRIDGE_TOKEN = process.env.ZBOX_BRIDGE_TOKEN || crypto.randomBytes(16).toString('hex');
+// 兜底：环境变量缺失或为空时，上面会生成随机 token（不对外暴露），
+// 此时 App 侧拿不到它 → WebView 无法鉴权 → UI 会白屏而不是「无鉴权可用」。
+// 这是刻意的失败模式：宁可 UI 起不来，也不留一个空 token 可通过的本地服务。
+if (!BRIDGE_TOKEN) {
+  console.error('[bridge] FATAL: BRIDGE_TOKEN 为空，拒绝以无鉴权状态启动');
+  process.exit(1);
+}
 // 只读且无副作用，允许免 token（前端每 3s 轮询，避免其被 CORS 预检拖慢）
 const PUBLIC_PATHS = new Set(['/status', '/auth']);
 
@@ -286,7 +294,19 @@ function originAllowed(origin) {
 function tokenOk(req, url) {
   if (PUBLIC_PATHS.has(url.pathname)) return true;
   const t = req.headers['x-bridge-token'] || url.searchParams.get('token');
-  return t === BRIDGE_TOKEN;
+  // 恒定时间比较：普通 === 会在第一个不同字节处提前返回，泄漏前缀匹配长度。
+  // bridge 只听 127.0.0.1，但同设备任意 App 也能访问 loopback，理论上可借
+  // 时序差异逐字节枚举 token。timingSafeEqual 要求等长入参，长度不同直接判否
+  // （长度本身不是秘密：token 固定 32 个 hex 字符）。
+  return timingSafeEqual(String(t ?? ''), BRIDGE_TOKEN);
+}
+
+// 等长则恒定时间比较；长度不同立即返回 false（不泄漏内容）。
+function timingSafeEqual(a, b) {
+  const ab = Buffer.from(a, 'utf8');
+  const bb = Buffer.from(b, 'utf8');
+  if (ab.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ab, bb);
 }
 
 const server = http.createServer(async (req, res) => {
