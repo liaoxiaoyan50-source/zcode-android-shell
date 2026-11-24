@@ -18,11 +18,14 @@ name: Build ZBox APK
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - 'zbox/**'
-      - '.github/workflows/build-apk.yml'
+  # 不在 push 时自动构建：完整构建要下 121MB layer1 + 手搓 APK，约 5-10 分钟，
+  # 每次改文档都触发太浪费。需要产物时手动点 Run workflow。
+  # 想改回自动，取消下面注释并按需收窄 paths：
+  # push:
+  #   branches: [main]
+  #   paths:
+  #     - 'zbox/**'
+  #     - '.github/workflows/build-apk.yml'
 
 env:
   LAYER1_ASSET_NAME: layer1.tar.gz
@@ -43,17 +46,35 @@ jobs:
 
       - name: Install Android build tools
         run: |
+          # 为什么不用 apt 的 android-sdk-build-tools：
+          # Ubuntu 24.04 仓库里只有 29.0.3，那个版本还没有 d8（用旧的 dx），
+          # 而我们的构建链需要 aapt2 + d8。改从 Google 官方 cmdline-tools 装 34.0.0。
           sudo apt-get update -qq
-          sudo apt-get install -y -qq aapt apksigner zipalign android-sdk-build-tools
-          echo "--- 工具探测 ---"
+          sudo apt-get install -y -qq unzip curl
+
+          SDK=$HOME/android-sdk
+          mkdir -p "$SDK/cmdline-tools"
+          echo "== 下载 cmdline-tools…"
+          curl -fsSL --retry 3 -o /tmp/cli.zip \
+            https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+          unzip -q /tmp/cli.zip -d "$SDK/cmdline-tools"
+          mv "$SDK/cmdline-tools/cmdline-tools" "$SDK/cmdline-tools/latest"
+
+          export ANDROID_HOME=$SDK
+          export PATH=$SDK/cmdline-tools/latest/bin:$PATH
+
+          echo "== 接受许可 + 安装 build-tools;34.0.0 platforms;android-34…"
+          yes | sdkmanager --sdk_root="$SDK" --licenses > /dev/null 2>&1 || true
+          sdkmanager --sdk_root="$SDK" "build-tools;34.0.0" "platforms;android-34" > /dev/null
+
+          BT=$SDK/build-tools/34.0.0
+          echo "== 工具探测 =="
           for b in aapt2 d8 apksigner zipalign; do
-            p=$(command -v "$b" 2>/dev/null || ls -1 /usr/lib/android-sdk/build-tools/*/"$b" 2>/dev/null | head -1)
-            if [ -z "$p" ]; then echo "::error::$b 未找到"; exit 1; fi
-            echo "$b -> $p"
-            # 把 build-tools 下的工具补进 PATH（apt 装的常在非标准路径）
-            d=$(dirname "$p")
-            echo "$d" >> "$GITHUB_PATH"
+            if [ ! -x "$BT/$b" ]; then echo "::error::$b 缺失于 $BT"; exit 1; fi
+            echo "$b -> $BT/$b"
           done
+          echo "$BT" >> "$GITHUB_PATH"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
 
       - name: Fetch layer1 (Ubuntu rootfs from Release)
         run: |
