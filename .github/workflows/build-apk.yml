@@ -1,0 +1,170 @@
+name: Build ZBox APK
+
+# 云构建：产出可安装的 zbox-debug.apk
+#
+# 为什么不把 layer1.tar.gz 提交进仓库：
+#   它是 121MB 的 Ubuntu rootfs，超出 GitHub 单文件 100MB 限制。
+#   方案：发布到本仓库的 Release（私有仓库的 Release 同样私有），
+#   CI 与本地都从那里下载。
+#
+# 构建链说明：
+#   本项目在端上用 aapt2 + javac + d8 + apksigner 手搓 APK（不用 Gradle），
+#   这里复现同一条链。targetSdk 必须是 28——Android 10+ 的 W^X 会禁止
+#   exec 应用私有目录里的文件，而 rootfs 正是解压到那里。
+#
+# 签名：
+#   配置 ZBOX_KEYSTORE_BASE64 / ZBOX_STORE_PASS / ZBOX_KEY_PASS 三个 Secrets
+#   即可产出与本地一致的签名（可覆盖安装）。未配置则临时自签，仅供调试。
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'zbox/**'
+      - '.github/workflows/build-apk.yml'
+
+env:
+  LAYER1_ASSET_NAME: layer1.tar.gz
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq aapt apksigner zipalign android-sdk-build-tools
+          echo "--- 工具探测 ---"
+          for b in aapt2 d8 apksigner zipalign; do
+            p=$(command -v "$b" 2>/dev/null || ls -1 /usr/lib/android-sdk/build-tools/*/"$b" 2>/dev/null | head -1)
+            if [ -z "$p" ]; then echo "::error::$b 未找到"; exit 1; fi
+            echo "$b -> $p"
+            # 把 build-tools 下的工具补进 PATH（apt 装的常在非标准路径）
+            d=$(dirname "$p")
+            echo "$d" >> "$GITHUB_PATH"
+          done
+
+      - name: Fetch layer1 (Ubuntu rootfs from Release)
+        run: |
+          set -e
+          OUT=zbox/assets/layer1.tar.gz
+          if [ -f "$OUT" ]; then echo "已存在，跳过"; exit 0; fi
+
+          # 从本仓库最新 Release 找 layer1.tar.gz
+          URL=$(gh release view --json assets \
+                 --jq ".assets[] | select(.name == \"${LAYER1_ASSET_NAME}\") | .url" 2>/dev/null || true)
+          if [ -z "$URL" ] || [ "$URL" = "null" ]; then
+            echo "::error::Release 里没有 ${LAYER1_ASSET_NAME}。"
+            echo "请先在本地执行 .zbox-build/publish-layer1.sh 上传，或手动附件到 Release。"
+            exit 1
+          fi
+
+          echo "从 Release 下载（asset API）"
+          gh api "$URL" -H "Accept: application/octet-stream" > "$OUT"
+          ls -lh "$OUT"
+          tar -tzf "$OUT" > /dev/null && echo "tar 完整性 OK"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Fetch android.jar
+        run: |
+          mkdir -p zbox/.build
+          curl -fsSL --retry 3 -o zbox/.build/android.jar \
+            https://repo1.maven.org/maven2/org/robolectric/android-all/14-robolectric-10818077/android-all-14-robolectric-10818077.jar
+          ls -lh zbox/.build/android.jar
+
+      - name: Run unit tests
+        run: sh zbox/test/run-tests.sh
+
+      - name: Build APK
+        run: |
+          set -e
+          P=$PWD/zbox
+          W=$P/.build
+          AJ=$W/android.jar
+          mkdir -p "$W/classes" "$W/dex"
+
+          # 资源
+          RES_ARG=""
+          if [ -d "$P/res" ]; then
+            rm -rf "$W/res-compiled"; mkdir -p "$W/res-compiled"
+            aapt2 compile --dir "$P/res" -o "$W/res-compiled"
+            RES_ARG=$(ls "$W/res-compiled"/*.flat 2>/dev/null | sed 's|^|-R |' | tr '\n' ' ')
+          fi
+
+          # link（含 assets：layer1 rootfs + 启动脚本）
+          aapt2 link -o "$W/base.apk" -I "$AJ" \
+            --manifest "$P/AndroidManifest.xml" -A "$P/assets" $RES_ARG \
+            --min-sdk-version 26 --target-sdk-version 28
+
+          # 编译
+          javac --release 8 -classpath "$AJ" -d "$W/classes" \
+            "$P/src/com/zbox/shell/ZBoxUtil.java" \
+            "$P/src/com/zbox/shell/MainActivity.java"
+          jar cf "$W/classes.jar" -C "$W/classes" .
+          d8 --release --min-api 26 --output "$W/dex" "$W/classes.jar"
+          jar uf "$W/base.apk" -C "$W/dex" classes.dex
+          zipalign -f 4 "$W/base.apk" "$W/aligned.apk"
+
+      - name: Sign APK
+        run: |
+          set -e
+          W=zbox/.build
+          if [ -n "${{ secrets.ZBOX_KEYSTORE_BASE64 }}" ]; then
+            echo "${{ secrets.ZBOX_KEYSTORE_BASE64 }}" | base64 -d > "$W/zbox.keystore"
+            KS_PASS="${{ secrets.ZBOX_STORE_PASS }}"
+            KEY_PASS="${{ secrets.ZBOX_KEY_PASS }}"
+            echo "使用仓库配置的签名密钥"
+          else
+            echo "::warning::未配置签名 Secrets，使用临时自签密钥——产物无法覆盖安装已有版本"
+            keytool -genkeypair -keystore "$W/zbox.keystore" -alias zbox \
+              -storepass ephemeral -keypass ephemeral -keyalg RSA -keysize 2048 \
+              -validity 10000 -dname "CN=ZBox CI,O=ZBox,C=CN"
+            KS_PASS=ephemeral; KEY_PASS=ephemeral
+          fi
+          apksigner sign --ks "$W/zbox.keystore" --ks-pass "pass:$KS_PASS" \
+            --ks-key-alias zbox --key-pass "pass:$KEY_PASS" \
+            --out zbox/zbox-debug.apk "$W/aligned.apk"
+          apksigner verify --print-certs zbox/zbox-debug.apk | head -3
+
+      - name: Verify APK contents
+        run: |
+          set -e
+          echo "--- targetSdk 必须是 28 ---"
+          aapt dump badging zbox/zbox-debug.apk | grep -E "sdkVersion|package: name" | head -3
+          echo "--- assets 里必须有 layer1 ---"
+          unzip -l zbox/zbox-debug.apk | grep -E "layer1.tar.gz|zboot.sh|zcheck.sh" || {
+            echo "::error::APK 缺少关键 assets"; exit 1;
+          }
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: zbox-debug-apk
+          path: zbox/zbox-debug.apk
+          retention-days: 30
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### ZBox APK 构建"
+            echo ""
+            if [ -f zbox/zbox-debug.apk ]; then
+              echo "- 产物：\`zbox-debug.apk\`（$(du -h zbox/zbox-debug.apk | cut -f1)）"
+              echo "- 在本次运行页面底部 **Artifacts** 区域下载"
+            else
+              echo "- 构建失败，查看上方步骤日志"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

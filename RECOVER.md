@@ -1,0 +1,315 @@
+# ZBox 灾后重建指南
+
+> 目标：拿到一份只有源码的仓库，从零恢复出可安装、可运行的 ZBox APK。
+> 适用于手机丢失 / 系统重置 / 换新设备。
+
+---
+
+## 0. ZBox 是什么
+
+Android APK 壳（`com.zbox.shell`），内部通过 **chroot + WebView** 在手机上**本地运行 ZCode**：
+
+```
+WebView (壳 UI)
+   │ http://127.0.0.1:3030
+   ▼
+chroot Ubuntu (filesDir/rootfs)
+   ├── /opt/zserver   官方 @zcode/server，托管官方 web UI
+   └── /opt/zbox      Node + zcode.cjs (agent)，由 server 以 stdio 拉起
+```
+
+**三层结构**（都在 APK 的 assets 或内部存储，不入 git）：
+
+| 层 | 内容 | 大小 | 来源 |
+|---|---|---|---|
+| layer1 | Ubuntu 24.04.5 arm64 base rootfs | 121MB | Ubuntu 官方 + 补装 git/curl |
+| layer2 | `/opt/zbox`：Node 24 + zcode.cjs + 内置插件 + bridge | 89MB | ZCode 官方 deb |
+| layer3 | `/opt/zserver`：官方 server dist + web dist + 依赖 | 57MB | 本地 `pnpm build` |
+
+`layer1` 打进 APK；`layer2`/`layer3` 放在内部存储 `/storage/emulated/0/Zcode/`，
+首次启动由 `zboot.sh` 按版本戳解压安装（见 `assets/zboot.sh` 的 `install_layer`）。
+
+---
+
+## 1. 先决条件
+
+- **设备**：Android arm64，**已 root**（KernelSU / Magisk 均可，需要 `su`）
+- **端口**：3030（zserver）、32123（bridge 兜底，通常不启用）
+- **磁盘**：约 1.5GB 可用（rootfs 390MB 解压 + node_modules）
+- **构建机**：Linux x64/arm64 或 Termux，需要：
+  - JDK 17
+  - Android build-tools（`aapt2`、`d8`、`apksigner`、`zipalign`）
+  - Node 24.x + pnpm 10.33.x（仅在重建 layer2/3 时需要）
+
+> **targetSdk 必须是 28**。Android 10+ 强制 W^X：应用私有目录里「可写」的文件
+> 不允许 exec，而 rootfs（含 `/bin/sh`、`node`）正解压在 `filesDir` 这种可写目录。
+> 改高会直接导致 chroot 起不来。
+
+---
+
+## 2. 只想要 APK（layer 已发布在 Release）
+
+`layer1` 在本仓库的 **Releases → `layer1-runtime`** 附件里。
+`layer2`/`layer3` 若也在 Release 里，直接下载放到设备即可。
+
+```sh
+git clone https://github.com/<you>/zcode-android-shell
+cd zcode-android-shell
+
+# 取 layer1（121MB）
+gh release download layer1-runtime --pattern 'layer1.tar.gz' --dir zbox/assets/
+
+# 构建
+sh zbox/build.sh          # 或让 CI 构建：push 后到 Actions → Artifacts 下载
+```
+
+**在设备上装层与安装**：
+
+```sh
+# layer2/layer3 放到内部存储（zboot.sh 从这里取）
+su -c 'cp layer2.tar.gz layer3.tar.gz /storage/emulated/0/Zcode/'
+su -c 'date +%Y%m%d%H%M%S > /storage/emulated/0/Zcode/layer2.ver'
+su -c 'date +%Y%m%d%H%M%S > /storage/emulated/0/Zcode/layer3.ver'
+
+# 装 APK（先拷到 /data/local/tmp，pm 读不了 FUSE 路径）
+adb push zbox-debug.apk /data/local/tmp/
+adb shell pm install -r /data/local/tmp/zbox-debug.apk
+adb shell am start -n com.zbox.shell/.MainActivity
+```
+
+---
+
+## 3. 完整重建（layer 也丢了）
+
+### 3.1 重建 layer1（Ubuntu rootfs）
+
+基础 rootfs 可从 Ubuntu 官方拉（约 30MB 下载 / 390MB 解压）：
+
+```sh
+rm -f zbox/assets/layer1.tar.gz
+sh .zbox-build/fetch-layer1.sh
+```
+
+但这只给你**纯净 rootfs**。ZBox 还需要 `git` 和 `curl`（agent 拉代码、下插件）。
+在 rootfs 内补装：
+
+```sh
+ROOTFS=/tmp/rootfs
+mkdir -p $ROOTFS
+sudo tar -xzf zbox/assets/layer1.tar.gz -C $ROOTFS
+
+# arm64 rootfs 在 x64 机器上需要 qemu 才能 chroot
+sudo apt-get install -y qemu-user-static binfmt-support
+sudo cp /usr/bin/qemu-aarch64-static $ROOTFS/usr/bin/ 2>/dev/null || true
+
+sudo mount --bind /dev $ROOTFS/dev
+sudo mount -t proc proc $ROOTFS/proc
+sudo mount -t sysfs sys $ROOTFS/sys
+sudo cp /etc/resolv.conf $ROOTFS/etc/
+
+sudo chroot $ROOTFS /bin/sh -c '
+  cat > /etc/apt/sources.list.d/ubuntu.sources <<EOF
+Types: deb
+URIs: http://ports.ubuntu.com/ubuntu-ports
+Suites: noble noble-updates
+Components: main universe
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+EOF
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  apt-get install -y -qq --no-install-recommends git curl ca-certificates
+  apt-get clean; rm -rf /var/lib/apt/lists/*
+'
+
+sudo umount $ROOTFS/sys $ROOTFS/proc $ROOTFS/dev
+sudo rm -f $ROOTFS/usr/bin/qemu-aarch64-static
+
+# 重打包（顶层必须是 ./bin ./etc …，zextract1.sh 直接解到 rootfs 根）
+sudo tar -czf zbox/assets/layer1.tar.gz --sort=name --owner=0 --group=0 \
+  --numeric-owner -C $ROOTFS .
+sudo rm -rf $ROOTFS
+
+sh .zbox-build/publish-layer1.sh      # 上传到 Release，供 CI 使用
+```
+
+### 3.2 重建 layer2（Node + agent + bridge）
+
+从 ZCode 官方 deb 提取，只替换 `runtime/`，保留 `bin/`（自家 bridge）和 `node/`：
+
+```sh
+# 1) 下载官方 4.0.0 arm64 deb（约 195MB）
+curl -L -o zc4.deb \
+  https://cdn-zcode.z.ai/zcode/electron/releases/4.0.0/linux-arm64/ZCode-4.0.0-linux-arm64.deb
+dpkg-deb -x zc4.deb zc4x
+# 官方 agent 在 resources/glm/：zcode.cjs + packages/ + node-runtime/
+
+# 2) 解出现有 layer2（若还有备份），或从 APK assets 结构重建 bin/ + node/
+mkdir -p l2/opt/zbox/runtime
+tar cf - -C zc4x/opt/ZCode/resources/glm zcode.cjs packages node-runtime \
+  | tar xf - -C l2/opt/zbox/runtime
+cp zc4x/opt/ZCode/resources/config/provider/zcode-builtin.json l2/opt/zbox/runtime/provider/
+
+# 3) 拷入 Node 24（可复用 layer2 备份里的 opt/zbox/node）
+# 4) 拷入自家 bridge：zbox-bridge/bin/bridge.cjs + zbox-bridge.sh → l2/opt/zbox/bin/
+# 5) 打包
+cd l2 && tar -czf ../layer2.tar.gz opt
+```
+
+> **agent 版本必须与 server 匹配**。4.0.0 server 的 setting schema 含
+> `totalTokensReminderEnabled` / `agentAlwaysBackgroundEnabled`，0.17.3 的
+> zod strict 不认，会报 `unrecognized_keys` 白屏。0.18.0 才支持。
+
+### 3.3 重建 layer3（官方 server + web）
+
+```sh
+# 1) 官方源码（约 95MB）
+curl -L -o zc4-src.tgz https://codeload.github.com/zai-org/ZCode/tar.gz/refs/tags/v4.0.0
+mkdir -p build && tar -xzf zc4-src.tgz -C build   # → build/ZCode-4.0.0
+
+# 2) 装依赖 + 构建（Node 24 + pnpm 10.33.2）
+cd build/ZCode-4.0.0
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm --filter @zcode/web build        # 约 3.5 分钟
+pnpm --filter @zcode/server build     # 约 2 秒
+
+# 3) 装配
+mkdir -p ../../stage/opt/zserver/{dist,web,bin}
+cp -r packages/server/dist/* ../../stage/opt/zserver/dist/
+cp -r packages/web/dist/*    ../../stage/opt/zserver/web/
+
+# 4) 运行时依赖（server 外置了 ssh2/node-pty/undici 等）
+cd ../../stage/opt/zserver
+cat > package.json <<'EOF'
+{"name":"zserver","private":true,"type":"module","dependencies":{
+ "@hono/node-server":"^1.19.11","@hono/node-ws":"^1.3.0",
+ "@lydell/node-pty-linux-arm64":"1.2.0-beta.10","@napi-rs/keyring":"2.1.2",
+ "axios":"^1.13.6","combined-stream":"^1.0.8","follow-redirects":"^1.16.0",
+ "form-data":"^4.0.5","hono":"^4.12.9","node-forge":"^1.4.0",
+ "node-pty":"^1.0.0","proxy-from-env":"^1.1.0","ssh2":"^1.17.0",
+ "undici":"^6.24.1","ws":"^8.20.0","yaml":"^2.9.0","yauzl":"^3.3.0","yazl":"^3.3.1"}}
+EOF
+pnpm install --config.node-linker=hoisted
+
+# 5) node-pty 原生模块：复用预编译，免 gcc
+mkdir -p node_modules/node-pty/prebuilds/linux-arm64
+cp node_modules/@lydell/node-pty-linux-arm64/prebuilds/linux-arm64/pty.node \
+   node_modules/node-pty/prebuilds/linux-arm64/
+
+# 6) 启动脚本见下节「必须的运行时补丁」
+cd ../.. && tar -czf ../layer3.tar.gz opt
+```
+
+---
+
+## 4. 必须的运行时补丁（漏了会各种失败）
+
+这些是对官方 4.0.0 产物的修改，**重建 layer3 后必须重新应用**。
+
+### 4.1 `entry-http.js` 四处补丁
+
+| 位置 | 改法 | 不改的后果 |
+|---|---|---|
+| `createServerHostServices` 的 `projectStorageHostId` | 直接 `= "local"` | 「草稿会话创建失败」+「无法获取系统信息/无子目录」 |
+| `getTaskRow` | 查询加 workspacePath / taskId 兜底 | 归档、重命名报「task index 中不存在」 |
+| `updateTaskState` 的 UPDATE WHERE | 用 `row.workspace_key` 而非 `workspaceKey4(params)` | 归档静默失效（SQLite 更新 0 行不报错） |
+| `updateTaskPresentation` 同上 | 同上 | 重命名静默失效 |
+
+### 4.2 前端 bundle 两处补丁（`web/assets/index-*.js`）
+
+| 查找 | 替换 | 作用 |
+|---|---|---|
+| `service:n,controller:r},c,e,s` | `service:n,controller:void 0},c,e,s` | 修归档（window-controller channel 无实现，等 1000ms 超时） |
+| `k=!!(i&&!t&&!r),A=r||k,j=` | `k=!!(i&&!t&&!r),A=!0,j=` | 窄屏渲染侧栏 toggle |
+
+### 4.3 `web/index.html` 窄屏面板加宽
+
+```html
+<style id="zbox-browser-width">
+  @media (max-width: 767px) {
+    /* 收起态保持原样 */
+    #browser[style*="flex: 0 1 0px"] { flex-grow: 0 !important; }
+    /* 展开态：面板从 40% 加宽到 65% */
+    #browser:not([style*="flex: 0 1 0px"]) {
+      flex-grow: 186 !important;
+      flex-basis: 0px !important;
+    }
+  }
+</style>
+```
+
+> **绝不给 `#conversation-column` 加 `!important`**。面板收起时官方状态是
+> browser `0 1 0px` / 对话区 `100 1 0px`，被改写后布局塌成 0 宽 → 白屏。
+>
+> 也不要用全屏浮层（`width:100%`）：内部按 144px 完成测量的子树不会重算，
+> 整屏变黑。
+
+### 4.4 `zserver.sh` 环境变量
+
+```sh
+export ZCODE_SERVER_ID=local            # 4.0.0 用 serverId 当 ownerHostId，
+                                        # chroot hostname=localhost 会被当远程项目
+export ZCODE_SERVER_WORKSPACE=/workspace  # 不设会回退 process.cwd()=/opt/zserver
+export ZCODE_CREDENTIAL_SECRET_FILE=/root/.zcode/.zcode/v2/credential-secret
+export ZCODE_AGENT_SERVER_ARGS_JSON='["/opt/zbox/runtime/zcode.cjs","app-server","--stdio"]'
+```
+
+---
+
+## 5. 登录凭据怎么办
+
+WebView 里无法完成 OAuth 回调（`zcode://` scheme 打不开）。两种办法：
+
+1. **从桌面版播种**：把桌面版 `~/.zcode/` 下的
+   `credentials.json`、`credential-secret`、`provider_config.json`
+   复制到设备的 `rootfs/root/.zcode/`。
+2. **用远控页面登录**：先在壳外（浏览器）登录一次，再拷贝凭据。
+
+---
+
+## 6. 验证清单
+
+装好后逐项确认：
+
+| 项 | 怎么验 | 期望 |
+|---|---|---|
+| chroot 起来 | 看 `filesDir/boot.log` | 末行 `BOOT_SCRIPT_DONE` |
+| 层都装上 | boot.log 里 | `L2_UP_TO_DATE` / `L3_UP_TO_DATE` |
+| 工作区挂载 | boot.log + UI 选文件夹 | `WS_MOUNTED_MEDIA` + `WS_NS_ALREADY`，能列出手机文件夹 |
+| server 就绪 | `curl 127.0.0.1:3030/api/server-info` | `serverId":"local"`、`version":"4.0.0"` |
+| 会话能建 | UI 发一句话 | 有回复（不是 `remote-project-required`） |
+| 归档能用 | 点归档 | 任务从列表消失（不是静默失败） |
+| 侧栏能切 | 音量上键 | 侧栏开合 |
+
+---
+
+## 7. 排查工具
+
+### CDP（查真实 DOM，最有用）
+
+壳里已开 `WebView.setWebContentsDebuggingEnabled(true)`：
+
+```sh
+python3 cdp.py list                    # 列出页面
+python3 cdp.py eval 'JSON.stringify(innerWidth)'   # 执行 JS
+```
+
+> 必须用 **Termux 的 python3**（`/data/data/com.termux/files/usr/bin/python3`），
+> 且以 root 运行——容器直连 abstract socket 会被 reset。
+
+### 日志位置
+
+| 文件 | 内容 |
+|---|---|
+| `filesDir/boot.log` | zboot.sh 完整输出（层安装、挂载、启动标记） |
+| `filesDir/zserver.log` | server 运行日志（含 RPC 调用与错误） |
+| `logcat -s ZBoxConsole` | WebView 的 console 输出 |
+
+---
+
+## 8. 已知限制
+
+- **root 专属**：需要 KernelSU/Magisk 提供 `su`，无法在无 root 设备运行
+- **签名不可变**：换 keystore 后无法覆盖安装，必须先卸载（会丢应用数据）
+- **内存**：zserver + agent + WebView 同时跑约占 1.5-2GB，低内存设备会卡
+- **官方 UI 是桌面版**：窄屏适配靠上述 CSS 补丁，深层面板仍非移动端设计
+- **WebView 调试开关**：正式发布应改成 `if (BuildConfig.DEBUG)` 包裹
