@@ -17,6 +17,14 @@ F=%F%
 WS=%WS%
 TOKEN=%TOKEN%
 
+# 关键：把 R/F 解析成真实路径（去掉 /data/data → /data/user/0 软链）。
+# 实测 bind mount 挂在「真实路径」上时，通过软链路径访问是空的：
+#   /data/data/... → 空（走软链，落在 f2fs 空目录）
+#   /data/user/0/... → 正常（bind mount 真正挂的地方）
+# 这导致 chroot 内 /workspace 永远读不到内容，UI 选不了任何项目。
+R=$(readlink -f "$R")
+F=$(readlink -f "$F")
+
 # ---------- 0. layer 版本戳 ----------
 # tarball 更新后（layer2.ver/layer3.ver 与已装版本不一致）强制重装，
 # 修复「装一次永不更新」：仓库侧修复触达不到既有安装。
@@ -86,13 +94,27 @@ install_layer layer3.ver layer3.tar.gz L3
 #   3) /mnt/pass_through/0/emulated/0 passthrough 视图
 mkdir -p /data/media/0 $WS $R/workspace 2>/dev/null
 WS_OK=0
-if [ -n "$(ls -A $R/workspace 2>/dev/null | head -1)" ]; then
-  # 目录非空：无论是否挂载点，都已可用
+# 强制重挂判据：workspace 要么是空的，要么被挂成了错误的源（实测出现过
+# workspace 被 f2fs 空分区占用 —— /proc/mounts 里是 /dev/block/dm-XX 而非
+# bind mount，ls 出来 0 项，UI 里选不了任何项目）。这类「挂了但挂错」的情况
+# 必须靠挂载源类型识别，只看「非空」是漏网的。
+ws_src_ok() {
+  # 期望：bind mount，源是 /data/media/0（或 /storage/emulated/0、pass_through）
+  src=$(grep " $R/workspace " /proc/mounts 2>/dev/null | awk '{print $1}')
+  case "$src" in
+    /data/media/0|/storage/emulated/0|/mnt/pass_through/0/emulated/0) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+if [ -n "$(ls -A $R/workspace 2>/dev/null | head -1)" ] && ws_src_ok; then
   echo WS_READY_EXISTING; WS_OK=1
 else
-  # 目录为空：可能是未挂载，也可能是被挂成了空的底层（f2fs/tmpfs）。
-  # 不能只凭 mountpoint 就跳过，先卸掉空挂载再 bind。
-  if mountpoint -q $R/workspace 2>/dev/null; then
+  # 目录空，或挂载源不对（f2fs 空分区等）：先卸干净再 bind。
+  # 注意 umount 可能因 busy 失败，用 -l 惰性卸载兜底；两条都试后仍失败
+  # 就继续尝试 mount（新挂载会叠在上面，虽然不理想但比完全不可用强）。
+  if mountpoint -q $R/workspace 2>/dev/null || grep -q " $R/workspace " /proc/mounts 2>/dev/null; then
+    echo WS_BAD_SOURCE_REMOUNT
     umount $R/workspace 2>/dev/null || umount -l $R/workspace 2>/dev/null || true
   fi
   if mount -o bind /data/media/0 $R/workspace 2>>$F/ws-mount.err; then
@@ -120,7 +142,11 @@ fi
 # 现改为「拉起后轮询等端口就绪（最长 20s）再判 ZSERVER_UP」。
 wait_zserver_port() {
   i=0
-  while [ $i -lt 20 ]; do
+  # 4.0.0 冷启动明显更慢（要初始化 project-storage、provider registry、
+  # 还会做一次 workspace presentation 扫描，实测首次 20~40s）。原先 20s
+  # 上限会把「还在起」误判成 START_TIMEOUT，进而拉起兜底桥并跳过
+  # WS_NS 补挂 —— 表现为工作区空空、双 agent 并存。放宽到 60s。
+  while [ $i -lt 60 ]; do
     command -v ss >/dev/null 2>&1 && ss -ltn 2>/dev/null | grep -q ':3030 ' && return 0
     # 进程已退出就别等了（启动即崩）
     pgrep -f "entry-http" >/dev/null 2>&1 || return 1
@@ -147,6 +173,47 @@ elif [ -f $R/opt/zserver/bin/zserver.sh ]; then
       || echo ZSERVER_START_TIMEOUT
   fi
 else echo NO_ZSERVER; fi
+
+# ---------- 5.1 在 zserver 的挂载命名空间里补挂工作区 ----------
+# 为什么必须补这一步（实测根因）：
+#   zboot.sh 由 MainActivity 以 `su -c "sh zboot.sh"` 执行，脚本里的
+#   `nohup ... &` 会让 zserver 脱离进程树，被 init(pid 1) 收养，于是它
+#   继承的是 init 的挂载命名空间，而不是脚本所在的那个。第 4 步在脚本
+#   namespace 里做的 bind 对 zserver 完全不可见（chroot 内 /workspace 为空，
+#   UI 的「选择项目」一个文件夹都列不出来）。
+#   实测两个 namespace inode 不同（脚本 4026536331 / zserver 4026536250）。
+#   唯一可靠做法：拿 zserver 的 PID，用 nsenter 进它的 namespace 再挂。
+#   nsenter 不可用时静默跳过（不阻断启动，UI 顶多看不到工作区）。
+mount_workspace_in_server_ns() {
+  SPID=$(pgrep -f "entry-http" 2>/dev/null | head -1)
+  [ -n "$SPID" ] || { echo WS_NS_NO_SERVER; return 1; }
+  command -v nsenter >/dev/null 2>&1 || { echo WS_NS_NO_NSENTER; return 1; }
+  # 判据必须用 /proc/self/mountinfo 的「挂载点」字段（第 5 列），而不是
+  # /proc/mounts 的第 1 列 —— 后者对 bind mount 显示的是源设备（如
+  # /dev/block/dm-68），跟 workspace 目录本身所在的 f2fs 根分区无法区分，
+  # 会把「没挂」误判成「已挂」。mountinfo 里有独立的 mount point 字段，
+  # 且 bind 后内核会给出真正的挂载点条目。
+  if nsenter -t "$SPID" -m -- sh -c "grep -q ' $R/workspace ' /proc/self/mountinfo" 2>/dev/null; then
+    echo WS_NS_ALREADY; return 0
+  fi
+  # 先清掉可能存在的错误挂载（空 f2fs / 旧 bind）
+  nsenter -t "$SPID" -m -- umount "$R/workspace" 2>/dev/null \
+    || nsenter -t "$SPID" -m -- umount -l "$R/workspace" 2>/dev/null || true
+  if nsenter -t "$SPID" -m -- mount -o bind /data/media/0 "$R/workspace" 2>>$F/ws-mount.err; then
+    echo WS_NS_MOUNTED_MEDIA; return 0
+  elif nsenter -t "$SPID" -m -- mount -o bind "$WS" "$R/workspace" 2>>$F/ws-mount.err; then
+    echo WS_NS_MOUNTED_SDCARD; return 0
+  fi
+  echo WS_NS_MOUNT_FAILED
+  return 1
+}
+if [ "$ZSERVER_UP" = "1" ]; then
+  mount_workspace_in_server_ns
+elif pgrep -f "entry-http" >/dev/null 2>&1; then
+  # 端口还没通但进程在：也先把工作区挂进它的命名空间。
+  # 挂载与 server 是否 ready 无关，早挂省得用户看到空工作区。
+  mount_workspace_in_server_ns
+fi
 
 # ---------- 6. bridge（32123，仅兜底模式）----------
 # 内存优化：官方 server 就绪（ZSERVER_UP=1，含冷启动等待）时收敛旧桥——

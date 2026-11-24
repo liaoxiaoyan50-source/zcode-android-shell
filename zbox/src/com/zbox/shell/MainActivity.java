@@ -229,6 +229,13 @@ public class MainActivity extends Activity {
             // 原先 30 行 shell 内嵌在 Java 里，改一个引号就要重编译 APK 才能验证。
             String boot = writeScript("zboot.sh", readAsset("zboot.sh"));
             String r2 = su(boot);
+            // 把 zboot.sh 的完整输出落盘。之前这些标记只经 log() 进 UI，
+            // App 被杀后无从查起——「工作区为空」排查时只能靠反复猜。
+            try (java.io.Writer w = new java.io.OutputStreamWriter(
+                    new java.io.FileOutputStream(new File(filesDir, "boot.log")),
+                    StandardCharsets.UTF_8)) {
+                w.write(r2);
+            } catch (Exception e) { log("warn: boot.log 写入失败 " + e); }
             if (!r2.contains("BOOT_SCRIPT_DONE")) { fail("boot 失败\n" + r2); return; }
             if (r2.contains("L2_NOT_FOUND")) { fail("缺少 layer2.tar.gz（放到 " + WORKSPACE_SRC + "）"); return; }
             if (r2.contains("L2_INSTALLED")) log("Layer2 安装完成");
