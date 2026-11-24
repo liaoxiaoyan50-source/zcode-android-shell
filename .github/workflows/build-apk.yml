@@ -82,19 +82,27 @@ jobs:
           OUT=zbox/assets/layer1.tar.gz
           if [ -f "$OUT" ]; then echo "已存在，跳过"; exit 0; fi
 
-          # 从本仓库最新 Release 找 layer1.tar.gz
-          URL=$(gh release view --json assets \
-                 --jq ".assets[] | select(.name == \"${LAYER1_ASSET_NAME}\") | .url" 2>/dev/null || true)
-          if [ -z "$URL" ] || [ "$URL" = "null" ]; then
-            echo "::error::Release 里没有 ${LAYER1_ASSET_NAME}。"
-            echo "请先在本地执行 .zbox-build/publish-layer1.sh 上传，或手动附件到 Release。"
+          # 必须用 releases/assets/<id> 端点：
+          # gh release view --json assets 返回的 url 是**网页下载地址**
+          # （/releases/download/...），拿它去 gh api 会 404。
+          # 只有 asset API 支持 Accept: application/octet-stream 直取二进制。
+          echo "== 查询 Release 附件 id =="
+          ASSET_ID=$(gh api \
+            "repos/${{ github.repository }}/releases/tags/layer1-runtime" \
+            --jq '.assets[] | select(.name == "layer1.tar.gz") | .id' 2>/dev/null || true)
+
+          if [ -z "$ASSET_ID" ] || [ "$ASSET_ID" = "null" ]; then
+            echo "::error::Release layer1-runtime 里没有 layer1.tar.gz"
+            echo "请先在本地执行 .zbox-build/publish-layer1.sh 上传。"
             exit 1
           fi
 
-          echo "从 Release 下载（asset API）"
-          gh api "$URL" -H "Accept: application/octet-stream" > "$OUT"
+          echo "== 下载 asset id=$ASSET_ID（约 121MB）=="
+          gh api "repos/${{ github.repository }}/releases/assets/$ASSET_ID" \
+            -H "Accept: application/octet-stream" > "$OUT"
           ls -lh "$OUT"
-          tar -tzf "$OUT" > /dev/null && echo "tar 完整性 OK"
+          tar -tzf "$OUT" > /dev/null
+          echo "tar 完整性 OK，条目数 $(tar -tzf "$OUT" | wc -l)"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
