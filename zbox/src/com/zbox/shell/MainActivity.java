@@ -289,6 +289,11 @@ public class MainActivity extends Activity {
     void openWeb(final int readyPortArg) {
         int port = readyPortArg == 0 ? ZSERVER_PORT : readyPortArg;
         web = new WebView(this);
+        // 打开 WebView 远程调试：之后可用 chrome://inspect（USB/端口转发）或
+        // CDP 直连 http://127.0.0.1:9222/json 检查真实 DOM、改 CSS 即时预览。
+        // 这是排查窄屏布局唯一可靠的手段——4.0.0 的 class 经过压缩，靠读 bundle
+        // 反推选择器命中率极低。仅 debug 构建开启；正式发布应移除此行。
+        WebView.setWebContentsDebuggingEnabled(true);
         // 官方 web bundle 的 JS 响应头是 immutable（强缓存一年）。
         // 我们给资源打过补丁后必须让 WebView 重新下载，否则旧文件会被一直复用。
         // 这里在每次加载前清缓存；index.html 本身是 no-cache，清一次即可拿到最新 JS。
@@ -296,6 +301,17 @@ public class MainActivity extends Activity {
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
+        // 视口与缩放：这四个开关决定页面按 CSS 像素还是"桌面宽度"排版。
+        // 默认 useWideViewPort=false 时，WebView 按约 980px 的虚拟宽度渲染再整体
+        // 缩放——官方 UI 于是认为自己有 980px 可用，把侧面板与对话区并排摆开，
+        // 在 393px 的真机上表现为：面板被压窄、内部卡片（图标 + 打开按钮）溢出裁切。
+        // 打开 useWideViewPort 后页面严格按 device-width 排版，媒体的窄屏样式
+        // 与我们的 @media (max-width:600px) 覆盖才会真正命中。
+        s.setUseWideViewPort(true);
+        s.setLoadWithOverviewMode(true);
+        s.setSupportZoom(false);            // 官方 UI 自带缩放控件，禁用系统双击缩放
+        s.setBuiltInZoomControls(false);
+        s.setTextZoom(100);                 // 不跟随系统字体缩放，避免布局抖动
         // 本地 127.0.0.1 页面不需要 file:// 访问能力。
         // 但桥模式要加载 file:///android_asset/ —— 该路径由 allowFileAccess 控制，
         // 所以只在官方 UI 模式下关闭。
@@ -323,10 +339,13 @@ public class MainActivity extends Activity {
             web.loadUrl("file:///android_asset/www/index.html?port=" + BRIDGE_PORT
                     + "&token=" + bridgeToken);
         } else {
-            // 官方 UI 模式：侧边栏切换走 手势/音量上键（派发 Ctrl+B），
+            // 官方 UI 模式：侧边栏切换走 音量上键（派发 Ctrl+B），
             // 不再加悬浮按钮（官方 web 形态本身没有切换按钮——toggle 被门控在
             // usesCustomCaptionArea = isWindowsDesktop || isLinuxDesktop）
-            web.loadUrl("http://127.0.0.1:" + port + "/");
+            // 加 cache-buster：index.html 由 zserver 直接托管，WebView 会按 URL
+            // 缓存它；改完 web/index.html（如窄屏 CSS 补丁）后不换 URL 就永远拿到
+            // 旧版本，表现为「改了 HTML 但界面没变」。
+            web.loadUrl("http://127.0.0.1:" + port + "/?zb=" + System.currentTimeMillis());
         }
     }
 
