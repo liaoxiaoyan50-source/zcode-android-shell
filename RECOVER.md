@@ -47,7 +47,52 @@ chroot Ubuntu (filesDir/rootfs)
 
 ---
 
-## 2. 只想要 APK（layer 已发布在 Release）
+## 2. 用 GitHub Actions 云构建（推荐，无需本地环境）
+
+仓库已配好 `.github/workflows/build-apk.yml`，在 GitHub 网页上点几下就能产出 APK：
+
+**操作**：仓库页 → **Actions** → 左侧 `Build ZBox APK` → 右上 **Run workflow** → Run
+
+约 3-5 分钟完成，产物自动发到 **Releases → `apk-latest`** 的附件
+（`zbox-debug.apk`，约 126MB，含 layer1 rootfs）。
+
+下载直链：
+```
+https://github.com/<you>/zcode-android-shell/releases/download/apk-latest/zbox-debug.apk
+```
+
+**工作流做了什么**：
+1. 装 JDK 17 + Google 官方 cmdline-tools 的 build-tools 34（apt 的 29 没有 d8）
+2. 从 Release `layer1-runtime` 拉 121MB rootfs
+3. 跑 31 项单元测试（失败即中止）
+4. `aapt2 link`（含 assets）→ `javac` → `d8` → `zipalign` → `apksigner`
+5. 校验 `targetSdk=28` 且 assets 里确有 layer1/zboot.sh
+6. 发布到 Release 附件
+
+> 为什么发 Release 而不是 Actions Artifact：Artifact 免费配额只有 500MB，
+> 打满后报 `Artifact storage quota has been hit`；Release 附件不计该配额。
+
+### 让 CI 产出与你本地一致的签名
+
+默认用临时自签（`CN=ZBox CI`），**无法覆盖安装已有版本**。要产出可覆盖的 APK，
+配这三个仓库 Secrets（Settings → Secrets and variables → Actions）：
+
+| Secret | 内容 |
+|---|---|
+| `ZBOX_KEYSTORE_BASE64` | `base64 -w0 zbox/zbox.keystore` 的输出 |
+| `ZBOX_STORE_PASS` | keystore 口令 |
+| `ZBOX_KEY_PASS` | key 口令（通常与上面相同） |
+
+拿本地的 keystore：
+```sh
+# 你的仓库里没有 keystore（.gitignore 排除），从旧手机/备份取 zbox.keystore
+base64 -w0 zbox.keystore | pbcopy     # macOS
+base64 -w0 zbox.keystore              # Linux，复制输出
+```
+
+---
+
+## 3. 只想要 APK（本地构建，layer 已发布在 Release）
 
 `layer1` 在本仓库的 **Releases → `layer1-runtime`** 附件里。
 `layer2`/`layer3` 若也在 Release 里，直接下载放到设备即可。
@@ -79,9 +124,9 @@ adb shell am start -n com.zbox.shell/.MainActivity
 
 ---
 
-## 3. 完整重建（layer 也丢了）
+## 4. 完整重建（layer 也丢了）
 
-### 3.1 重建 layer1（Ubuntu rootfs）
+### 4.1 重建 layer1（Ubuntu rootfs）
 
 基础 rootfs 可从 Ubuntu 官方拉（约 30MB 下载 / 390MB 解压）：
 
@@ -132,7 +177,7 @@ sudo rm -rf $ROOTFS
 sh .zbox-build/publish-layer1.sh      # 上传到 Release，供 CI 使用
 ```
 
-### 3.2 重建 layer2（Node + agent + bridge）
+### 4.2 重建 layer2（Node + agent + bridge）
 
 从 ZCode 官方 deb 提取，只替换 `runtime/`，保留 `bin/`（自家 bridge）和 `node/`：
 
@@ -159,7 +204,7 @@ cd l2 && tar -czf ../layer2.tar.gz opt
 > `totalTokensReminderEnabled` / `agentAlwaysBackgroundEnabled`，0.17.3 的
 > zod strict 不认，会报 `unrecognized_keys` 白屏。0.18.0 才支持。
 
-### 3.3 重建 layer3（官方 server + web）
+### 4.3 重建 layer3（官方 server + web）
 
 ```sh
 # 1) 官方源码（约 95MB）
@@ -201,11 +246,11 @@ cd ../.. && tar -czf ../layer3.tar.gz opt
 
 ---
 
-## 4. 必须的运行时补丁（漏了会各种失败）
+## 5. 必须的运行时补丁（漏了会各种失败）
 
 这些是对官方 4.0.0 产物的修改，**重建 layer3 后必须重新应用**。
 
-### 4.1 `entry-http.js` 四处补丁
+### 5.1 `entry-http.js` 四处补丁
 
 | 位置 | 改法 | 不改的后果 |
 |---|---|---|
@@ -214,14 +259,14 @@ cd ../.. && tar -czf ../layer3.tar.gz opt
 | `updateTaskState` 的 UPDATE WHERE | 用 `row.workspace_key` 而非 `workspaceKey4(params)` | 归档静默失效（SQLite 更新 0 行不报错） |
 | `updateTaskPresentation` 同上 | 同上 | 重命名静默失效 |
 
-### 4.2 前端 bundle 两处补丁（`web/assets/index-*.js`）
+### 5.2 前端 bundle 两处补丁（`web/assets/index-*.js`）
 
 | 查找 | 替换 | 作用 |
 |---|---|---|
 | `service:n,controller:r},c,e,s` | `service:n,controller:void 0},c,e,s` | 修归档（window-controller channel 无实现，等 1000ms 超时） |
 | `k=!!(i&&!t&&!r),A=r||k,j=` | `k=!!(i&&!t&&!r),A=!0,j=` | 窄屏渲染侧栏 toggle |
 
-### 4.3 `web/index.html` 窄屏面板加宽
+### 5.3 `web/index.html` 窄屏面板加宽
 
 ```html
 <style id="zbox-browser-width">
@@ -243,7 +288,7 @@ cd ../.. && tar -czf ../layer3.tar.gz opt
 > 也不要用全屏浮层（`width:100%`）：内部按 144px 完成测量的子树不会重算，
 > 整屏变黑。
 
-### 4.4 `zserver.sh` 环境变量
+### 5.4 `zserver.sh` 环境变量
 
 ```sh
 export ZCODE_SERVER_ID=local            # 4.0.0 用 serverId 当 ownerHostId，
@@ -255,7 +300,7 @@ export ZCODE_AGENT_SERVER_ARGS_JSON='["/opt/zbox/runtime/zcode.cjs","app-server"
 
 ---
 
-## 5. 登录凭据怎么办
+## 6. 登录凭据怎么办
 
 WebView 里无法完成 OAuth 回调（`zcode://` scheme 打不开）。两种办法：
 
@@ -266,7 +311,7 @@ WebView 里无法完成 OAuth 回调（`zcode://` scheme 打不开）。两种�
 
 ---
 
-## 6. 验证清单
+## 7. 验证清单
 
 装好后逐项确认：
 
@@ -282,7 +327,7 @@ WebView 里无法完成 OAuth 回调（`zcode://` scheme 打不开）。两种�
 
 ---
 
-## 7. 排查工具
+## 8. 排查工具
 
 ### CDP（查真实 DOM，最有用）
 
@@ -306,7 +351,7 @@ python3 cdp.py eval 'JSON.stringify(innerWidth)'   # 执行 JS
 
 ---
 
-## 8. 已知限制
+## 9. 已知限制
 
 - **root 专属**：需要 KernelSU/Magisk 提供 `su`，无法在无 root 设备运行
 - **签名不可变**：换 keystore 后无法覆盖安装，必须先卸载（会丢应用数据）
