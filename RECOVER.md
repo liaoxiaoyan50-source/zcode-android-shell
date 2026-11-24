@@ -72,10 +72,14 @@ https://github.com/<you>/zcode-android-shell/releases/download/apk-latest/zbox-d
 > 为什么发 Release 而不是 Actions Artifact：Artifact 免费配额只有 500MB，
 > 打满后报 `Artifact storage quota has been hit`；Release 附件不计该配额。
 
-### 让 CI 产出与你本地一致的签名
+### 签名 Secrets（本仓库已配置）
 
-默认用临时自签（`CN=ZBox CI`），**无法覆盖安装已有版本**。要产出可覆盖的 APK，
-配这三个仓库 Secrets（Settings → Secrets and variables → Actions）：
+> **当前状态：三个 Secrets 已配好**，CI 产物签名 `CN=ZBox Debug`，
+> 指纹 `0bc6800cf5ab3ae350fd4069d4847465077e1d12cea68e81638dff0a64a58014`，
+> 与本地构建一致，**可直接覆盖安装**现有 ZBox。
+
+若换机器/重建仓库，需要重新配置这三个 Secrets
+（Settings → Secrets and variables → Actions）：
 
 | Secret | 内容 |
 |---|---|
