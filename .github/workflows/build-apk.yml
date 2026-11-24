@@ -30,6 +30,9 @@ on:
 env:
   LAYER1_ASSET_NAME: layer1.tar.gz
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -177,12 +180,32 @@ jobs:
             echo "::error::APK 缺少关键 assets"; exit 1;
           }
 
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: zbox-debug-apk
-          path: zbox/zbox-debug.apk
-          retention-days: 30
+      # 不传 Actions Artifact：免费账号的 Artifact 配额只有 500MB，很容易打满
+      # （报 "Artifact storage quota has been hit"）。改用 Release 附件——
+      # 附件不计入 Artifact 配额，且能长期保存、可直接下载链接安装。
+      - name: Publish APK to Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          TAG="apk-latest"
+          APK=zbox/zbox-debug.apk
+          ls -lh "$APK"
+
+          NOTE=$(printf 'ZBox APK 自动构建产物\n\n- commit: %s\n- 构建时间: %s\n- 签名: %s\n\n安装：\n```sh\nadb install -r zbox-debug.apk\n```\n' \
+            "${{ github.sha }}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            "$([ -n "${{ secrets.ZBOX_KEYSTORE_BASE64 }}" ] && echo '仓库密钥' || echo '临时自签（无法覆盖安装）')")
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" --clobber
+          else
+            gh release create "$TAG" "$APK" \
+              --title "ZBox APK (latest)" \
+              --notes "$NOTE"
+          fi
+          echo "下载地址："
+          gh release view "$TAG" --json assets \
+            --jq '.assets[] | select(.name=="zbox-debug.apk") | .browser_download_url'
 
       - name: Summary
         if: always()
