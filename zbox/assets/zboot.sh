@@ -133,6 +133,24 @@ if [ "$WS_OK" = "1" ] && [ -z "$(ls -A $R/workspace 2>/dev/null | head -1)" ]; t
   echo WS_EMPTY
 fi
 
+# ---------- 4.5 凭据密钥（4.0.0 强制要求，缺失则 startup failed）----------
+# 4.0.0 server 启动时强制要求 credential-secret 文件存在（0600，32–4096 字节），
+# 用于加密 provider 凭据。首次启动该文件不存在 → CREDENTIAL_SECURE_STORAGE_UNAVAILABLE
+# 直接退出。此处幂等生成：已存在则跳过，不存在则 urandom 生成 32 字节并锁权限。
+# 注意：必须生成在 chroot 内（$R/root/...），不是宿主路径。
+ZCODE_SECRET_DIR="$R/root/.zcode/.zcode/v2"
+ZCODE_SECRET_FILE="$ZCODE_SECRET_DIR/credential-secret"
+if [ ! -f "$ZCODE_SECRET_FILE" ]; then
+  mkdir -p "$ZCODE_SECRET_DIR"
+  head -c 32 /dev/urandom > "$ZCODE_SECRET_FILE"
+  chmod 600 "$ZCODE_SECRET_FILE"
+  echo CREDENTIAL_SECRET_GENERATED
+else
+  # 权限可能被误改，确保 0600
+  chmod 600 "$ZCODE_SECRET_FILE" 2>/dev/null
+  echo CREDENTIAL_SECRET_EXISTS
+fi
+
 # ---------- 5. 官方 server（3030）----------
 # 端口写死说明：真实端口硬编码在 layer3 内 zserver.sh（PORT=3030），root 侧
 # 两处 grep 与 conf 的「单一来源」尚未打通（见审查报告「配置漂移」条目）——
