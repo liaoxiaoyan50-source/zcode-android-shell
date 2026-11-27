@@ -51,6 +51,12 @@ public class MainActivity extends Activity {
     TextView status;
     WebView web;
     Handler ui;
+    /** 当前加载的本地端口（3030 官方 UI），供 OAuth 回调补发时拼 URL */
+    int loadedPort = 0;
+    /** 待交付的 zcode:// OAuth 回调 URL（页面导航销毁钩子时暂存，重载后补发） */
+    String pendingOAuthCallback;
+    /** 补发重试计数：本地 UI 的 React useEffect 注册钩子可能晚于 onPageFinished */
+    int oauthRetries = 0;
 
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -316,7 +322,31 @@ public class MainActivity extends Activity {
         // 但桥模式要加载 file:///android_asset/ —— 该路径由 allowFileAccess 控制，
         // 所以只在官方 UI 模式下关闭。
         s.setAllowFileAccess(false);
-        web.setWebViewClient(new WebViewClient());
+        loadedPort = port;
+        // OAuth 回调拦截：授权完成后网站回跳 zcode://oauth/callback?code=…&state=…，
+        // 该 scheme 在 WebView 里解析不了（ERR_UNKNOWN_URL_SCHEME）。桌面版靠系统协议处理
+        // 把 URL 转给 renderer；纯 web 构建的 platform.onOAuthCallback 是空函数，所以我们在
+        // layer3 的 web bundle 里把它改写成 window.__zboxOAuthHandler 钩子。这里拦下回调 URL
+        // → 暂存 → 重载本地 UI（当前页正要跳走，钩子会随导航销毁）→ 页面就绪后经钩子把原始
+        // URL 交给前端 oauthService.handleCallback（走 WebSocket RPC 到 server 兑换 token）。
+        web.setWebViewClient(new WebViewClient() {
+            @Override public boolean shouldOverrideUrlLoading(WebView v, android.webkit.WebResourceRequest req) {
+                String u = req.getUrl().toString();
+                if (u.startsWith("zcode://oauth/callback")) {
+                    log("捕获 OAuth 回调，正在完成登录…");
+                    pendingOAuthCallback = u;
+                    oauthRetries = 0;
+                    v.loadUrl("http://127.0.0.1:" + loadedPort + "/?zbc=" + System.currentTimeMillis());
+                    return true;
+                }
+                // 其余 zcode://（share/import、workspace/open）本壳不支持，吞掉避免错误页
+                return u.startsWith("zcode://");
+            }
+            @Override public void onPageFinished(WebView v, String url) {
+                super.onPageFinished(v, url);
+                deliverPendingOAuth();
+            }
+        });
         // JS 控制台消息转发到 logcat（tag=ZBoxConsole）：官方 UI 的客户端侧报错
         // （如归档点击未产生服务器请求时的异常）只有这里能看到
         web.setWebChromeClient(new android.webkit.WebChromeClient() {
@@ -347,6 +377,45 @@ public class MainActivity extends Activity {
             // 旧版本，表现为「改了 HTML 但界面没变」。
             web.loadUrl("http://127.0.0.1:" + port + "/?zb=" + System.currentTimeMillis());
         }
+    }
+
+    /**
+     * 把暂存的 zcode:// OAuth 回调交付给页面 JS 钩子 window.__zboxOAuthHandler。
+     *
+     * 时序坑：onPageFinished 触发时 React 的 useEffect（注册钩子那次）可能还没跑完，
+     * 钩子未定义。这里轮询探测，最多重试 8 次（每次 400ms，覆盖约 3.2s 挂载窗口）。
+     * URL 先 URLEncoder 编码再以 decodeURIComponent 还原：编码串只含 [A-Za-z0-9.*_-]
+     * 与 %XX，可安全嵌进 JS 双引号字面量，杜绝引号/括号注入。
+     */
+    void deliverPendingOAuth() {
+        if (pendingOAuthCallback == null || web == null) return;
+        final String enc;
+        try {
+            enc = java.net.URLEncoder.encode(pendingOAuthCallback, "UTF-8").replace("+", "%20");
+        } catch (Exception e) { pendingOAuthCallback = null; return; }
+        final String js =
+                "(function(){var u=decodeURIComponent(\"" + enc + "\");"
+                + "if(typeof window.__zboxOAuthHandler==='function'){"
+                + "try{window.__zboxOAuthHandler(u);return 'SENT';}catch(err){return 'ERR:'+err;}}"
+                + "return 'NOHOOK';})()";
+        web.evaluateJavascript(js, new android.webkit.ValueCallback<String>() {
+            @Override public void onReceiveValue(String value) {
+                if (value == null) value = "";
+                if (value.contains("SENT")) {
+                    log("OAuth 回调已交付，登录完成中…");
+                    pendingOAuthCallback = null; oauthRetries = 0;
+                } else if (value.contains("ERR:")) {
+                    log("OAuth 处理出错：" + value.replace("\"", ""));
+                    pendingOAuthCallback = null; oauthRetries = 0;
+                } else if (oauthRetries < 8) {
+                    oauthRetries++;
+                    ui.postDelayed(MainActivity.this::deliverPendingOAuth, 400);
+                } else {
+                    log("⚠ OAuth 钩子未就绪（重试耗尽），请在 UI 内重新发起登录");
+                    pendingOAuthCallback = null; oauthRetries = 0;
+                }
+            }
+        });
     }
 
     /** 向 WebView 派发 Ctrl+B，触发官方 UI 的 toggleSidebar 快捷键（CmdOrCtrl+b 全局绑定） */
