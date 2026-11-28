@@ -699,15 +699,43 @@ public class MainActivity extends Activity {
                 if (resultMsg == null) return false;
                 try {
                     WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
-                    // 用一个临时 WebView 承载 URL，然后在 shouldOverrideUrlLoading 里
-                    // 交给系统浏览器并立刻释放 —— 这是 WebView 里截获 window.open
-                    // 目标地址的标准做法（onCreateWindow 本身拿不到 URL）。
+                    // 用一个临时 WebView 承载 window.open 的目标 URL，截到就交给系统浏览器。
+                    // webkit 的约定：onCreateWindow 本身拿不到 URL，必须给它一个 WebView，
+                    // 由它发起导航后我们才能从回调里读到地址。
+                    //
+                    // 实测要点：
+                    //  1) proxy 必须真的走一次导航，shouldOverrideUrlLoading 才会回调；
+                    //     但部分 WebView 版本对「不在视图树里的 WebView」会跳过加载，
+                    //     所以再加 onPageStarted 兜底，两条路都截一次（用 once 防重复）。
+                    //  2) 截到后立刻 destroy proxy，否则临时 WebView 会一直占内存。
                     final WebView proxy = new WebView(MainActivity.this);
+                    final boolean[] handled = {false};
+                    final java.util.concurrent.atomic.AtomicBoolean once =
+                            new java.util.concurrent.atomic.AtomicBoolean(false);
                     proxy.setWebViewClient(new WebViewClient() {
+                        private void take(String url) {
+                            if (!once.compareAndSet(false, true)) return;   // 只处理第一次
+                            handled[0] = true;
+                            if (url != null && url.startsWith("zcode://")) {
+                                // 某些情况下 window.open 直接给的就是回调，交给同一套逻辑
+                                pendingOAuthCallback = url;
+                                oauthRetries = 0;
+                            } else {
+                                openExternal(url);
+                            }
+                            try { proxy.destroy(); } catch (Exception ignored) {}
+                        }
                         @Override public boolean shouldOverrideUrlLoading(WebView v, android.webkit.WebResourceRequest req) {
-                            openExternal(req.getUrl().toString());
-                            v.destroy();
+                            take(req.getUrl().toString());
                             return true;
+                        }
+                        @Override public void onPageStarted(WebView v, String url, android.graphics.Bitmap favicon) {
+                            super.onPageStarted(v, url, favicon);
+                            // 兜底：有些实现不回调 shouldOverrideUrlLoading，但一定会回调这里。
+                            // 必须是 http(s) 才截，否则会把 about:blank 也当外链打开。
+                            if (url != null && (url.startsWith("http://") || url.startsWith("https://"))) {
+                                take(url);
+                            }
                         }
                     });
                     transport.setWebView(proxy);

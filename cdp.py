@@ -6,30 +6,70 @@
   python3 cdp.py eval '<js>'          # 在页面执行 JS 并打印结果
 """
 import json
+import os
 import socket
 import sys
 
-def _discover_socket():
-    """自动发现当前 WebView devtools abstract socket 名。
+def _discover_socket(pkg=None):
+    """自动发现 WebView devtools abstract socket 名。
 
     壳重启后 PID 会变，socket 名形如 @webview_devtools_remote_<pid>，
-    写死必然连不上。这里直接扫 /proc/net/unix。
+    写死必然连不上。这里扫 /proc/net/unix。
+
+    关键：socket 名里的数字就是**进程 pid**。同一台设备上可能同时开着多个
+    WebView —— 实测踩过：ai.zcodeshell 也开着 WebView（server 3.17.1），
+    被当成 ZBox 的 4.0.0 页面来诊断，导致「页面停在 17800」这类错误结论。
+    因此必须按包名过滤，默认只认 com.zbox.shell 的 pid。
     """
+    pkg = pkg or os.environ.get("ZBOX_PKG", "com.zbox.shell")
+    pids = set()
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            with open("/proc/%s/cmdline" % d, "rb") as f:
+                cmd = f.read().decode("utf-8", "replace").replace("\0", " ")
+        except Exception:
+            continue
+        if pkg in cmd:
+            pids.add(d)
     try:
         with open("/proc/net/unix", "r") as f:
             for line in f:
-                if "webview_devtools_remote_" in line:
-                    name = line.strip().split()[-1]   # 形如 @webview_devtools_remote_12345
-                    if name.startswith("@"):
-                        sock = "\0" + name[1:]
-                        # 只返回真正存在的那一个：/proc/net/unix 里可能残留已退出进程的条目，
-                        # 取第一个会连到死 socket（表现为 connect 成功但 /json 无响应，或
-                        # SOCK_NAME 为 None 时直接 TypeError）。这里校验 socket 还在。
-                        if _socket_alive(sock):
-                            return sock
+                if "webview_devtools_remote_" not in line:
+                    continue
+                name = line.strip().split()[-1]
+                if not name.startswith("@"):
+                    continue
+                pid = name.rsplit("_", 1)[-1]
+                # 有 pid 列表时只认自己的；列表为空（App 未运行）则不返回任何东西
+                if pids and pid not in pids:
+                    continue
+                if not pids:
+                    return None
+                sock = "\0" + name[1:]
+                # 只做「能连上」的粗筛，连不上就跳过该条目继续找下一个。
+                # 注意不能因为探测失败就放弃整个 socket：devtools 的 abstract
+                # socket 允许连上后不立刻响应，探测本身可能超时，
+                # 但真正的 /json 请求（下面的 http_get）照样能成功。
+                if _socket_alive(sock) or _socket_exists_only(sock):
+                    return sock
     except Exception:
         pass
     return None
+
+
+def _socket_exists_only(path):
+    """是否存在同名 abstract socket（不做读写，只判断内核里有这条绑定）。"""
+    try:
+        with open("/proc/net/unix", "r") as f:
+            want = path.lstrip("\0")
+            for line in f:
+                if line.rstrip().endswith("@" + want):
+                    return True
+    except Exception:
+        pass
+    return False
 
 
 def _socket_alive(path):
@@ -45,6 +85,16 @@ def _socket_alive(path):
 
 
 SOCK_NAME = _discover_socket()
+
+
+def _require_socket():
+    if SOCK_NAME is None:
+        print("找不到 %s 的 WebView devtools socket（App 可能没在运行）。\n"
+              "  先确认：pgrep -f com.zbox.shell\n"
+              "  注意：本工具只连自己的包，避免误连设备上其它 WebView。"
+              % os.environ.get("ZBOX_PKG", "com.zbox.shell"), file=sys.stderr)
+        sys.exit(2)
+    return SOCK_NAME
 
 
 def http_get(sock_path, path):
@@ -155,7 +205,7 @@ def main():
     cmd = sys.argv[1]
 
     if cmd == "list":
-        body = http_get(SOCK_NAME, "/json")
+        body = http_get(_require_socket(), "/json")
         pages = json.loads(body.decode("utf-8", "replace"))
         for p in pages:
             print(f"{p.get('type'):10} {p.get('title')!r}")
@@ -165,7 +215,7 @@ def main():
 
     if cmd == "eval":
         js = sys.argv[2]
-        body = http_get(SOCK_NAME, "/json")
+        body = http_get(_require_socket(), "/json")
         pages = json.loads(body.decode("utf-8", "replace"))
         target = next((p for p in pages if p.get("type") == "page"), None)
         if not target:
