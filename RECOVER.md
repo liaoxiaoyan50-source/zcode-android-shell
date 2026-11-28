@@ -42,6 +42,22 @@ chroot Ubuntu (filesDir/rootfs)
 ## 1. 先决条件
 
 - **设备**：Android arm64，**已 root**（KernelSU / Magisk 均可，需要 `su`）
+- **重装后必须重新授权 root**：卸载重装会让 Android 分配新的 uid
+  （实测同一台设备连续重装：10416 → 10417 → 10419），而 KernelSU/Magisk 的
+  授权是按 uid 记录的，旧授权不会自动跟到新 uid 上。
+  症状：App 启动页直接停在
+  `[失败] 异常: java.io.IOException: Cannot run program "su": error=2, No such file or directory`
+  —— 这句话有误导性：`/system/bin/su` 其实存在，是 KernelSU 没有把 su 挂进
+  这个进程的挂载命名空间（未授权进程看不到）。
+  处理：打开 KernelSU/Magisk → 应用列表 → 找到「ZCode / com.zbox.shell」→
+  重新打开授权开关 → 杀掉 App 重开。
+  判断依据（root shell 下）：
+  ```sh
+  # 当前 App 的 uid
+  stat -c '%u' /data/data/com.zbox.shell
+  # KernelSU 授权表里记录的 uid（应该与上面一致）
+  # 不一致就是掉授权了
+  ```
 - **端口**：只有 3030（zserver）。32123 bridge 与其自带前端已于 2026-11-28 移除
 - **磁盘**：约 1.5GB 可用（rootfs 390MB 解压 + node_modules）
 - **构建机**：Linux x64/arm64 或 Termux，需要：
@@ -418,6 +434,8 @@ python3 cdp.py eval 'JSON.stringify(innerWidth)'   # 执行 JS
 ## 9. 已知限制
 
 - **root 专属**：需要 KernelSU/Magisk 提供 `su`，无法在无 root 设备运行
+- **重装丢授权**：卸载重装后 uid 会变，KernelSU 授权需在管理器里重新打开一次，
+  否则表现为 `Cannot run program "su": error=2`（详见第 1 节先决条件）
 - **签名不可变**：换 keystore 后无法覆盖安装，必须先卸载（会丢应用数据）
 - **内存**：zserver + agent + WebView 同时跑约占 1.5-2GB，低内存设备会卡。
   实测反向教训：在设备上再起一个 zserver 副本（哪怕只多 ~200MB）
