@@ -49,10 +49,10 @@ for f in $STAGED; do
   # 自指豁免：这两个文件**定义**了下面的检测模式，字面量必然命中自己。
   # 只豁免它们，不豁免其他任何文件。
   case "$f" in
-    .githooks/pre-commit|.github/workflows/verify.yml) continue ;;
+    .githooks/pre-commit|.githooks/commit-msg|.github/workflows/verify.yml|check.sh) continue ;;
   esac
 
-  if head -n 2000 "$f" 2>/dev/null | grep -qE '(gho_|ghp_|github_pat_|AKIA[0-9A-Z]{16}|-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----)'; then
+  if head -n 2000 "$f" 2>/dev/null | grep -qE '(gho_[A-Za-z0-9]{30,}|ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{50,}|AKIA[0-9A-Z]{16}|-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----)'; then
     bad "疑似密钥/令牌：$f（提交前用 git diff --cached 确认）"
   fi
 done

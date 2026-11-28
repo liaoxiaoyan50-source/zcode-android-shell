@@ -97,7 +97,7 @@ jobs:
           for f in $(git ls-files '*.sh' '*.java' '*.yml' '*.yaml' '*.md' '*.conf' '*.xml' '*.json'); do
             [ -f "$f" ] || continue
             # 自指豁免：本文件定义了下面的检测模式，字面量必然命中自己
-            case "$f" in .github/workflows/verify.yml|.githooks/pre-commit) continue ;; esac
+            case "$f" in .github/workflows/verify.yml|.githooks/pre-commit|.githooks/commit-msg) continue ;; esac
             if grep -qE '(gho_[A-Za-z0-9]{30,}|ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{50,}|AKIA[0-9A-Z]{16}|-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----)' "$f"; then
               echo "::error file=$f::疑似硬编码密钥/令牌"
               FAIL=1

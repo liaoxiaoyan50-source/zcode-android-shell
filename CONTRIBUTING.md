@@ -255,19 +255,24 @@ git switch -c rescue <sha>      # 从那里拉回来
 
 ### 本地（提交时）
 
-每个 clone 执行一次：
-
 ```sh
-sh .githooks/install.sh
+sh .githooks/install.sh     # 启用钩子（每个 clone 一次）
+sh check.sh                 # 或随时手工跑全套检查
 ```
 
-| 钩子 | 检查 | 耗时 |
+| 入口 | 检查 | 耗时 |
 |---|---|---|
-| `commit-msg` | Conventional Commits 格式 | <0.1s |
-| `pre-commit` | 脚本语法、密钥、冲突标记、单测 | ~2s |
+| `commit-msg` 钩子 | Conventional Commits 格式 | <0.1s |
+| `pre-commit` 钩子 | 脚本语法、密钥、冲突标记、单测 | ~2s |
+| `check.sh` | 上面全部（不依赖钩子） | ~3s |
 
 > **设计原则**：钩子只做「快、稳、零依赖」的检查。慢检查（打包 APK）放 CI。
 > 门禁一旦让提交变慢，人就学会 `--no-verify` 绕过它，那还不如没有。
+
+> **为什么还要 `check.sh`**：Git 钩子依赖文件执行位，而本仓库可能被放在
+> FUSE / `/storage/emulated` 这类 `chmod` 静默失效的挂载上——这时钩子**不会
+> 触发，也不报错**，只打一行 `hint`。`check.sh` 用 `sh` 调用，绕开执行位问题。
+> 钩子是顺手，`check.sh` 和 CI 才是硬约束。
 
 紧急情况可 `git commit --no-verify`，但要在 PR 描述里写明原因。
 
