@@ -237,58 +237,64 @@ wait_zserver_port() {
   return 1
 }
 
-# 占用 3030 的 entry-http 进程是否属于**当前** rootfs。
-# 为什么需要：卸载/覆盖安装后，上一版 App 的 zserver 可能仍活着（它 nohup 到 init 收养，
-# 不随 Activity 结束），其 /proc/<pid>/root 指向
-#   /data/user/0/<旧uuid>==deleted==/files/rootfs
-# 该目录已随卸载消失，于是它的静态资源全 404（GET / → 404），
-# 但 /api/server-info 这类不读文件的接口仍返回 200 —— 看起来「服务正常」，界面却打不开。
-# 实测事故：用户卸载重装后界面 404，根因就是这个孤儿进程占着端口。
-#
-# 判据不能用 `readlink -f` 求真实路径再比对：实测在本环境（proc + fuser 组合）
-# readlink -f 会直接失败返回空，两边都空就会误判成「属于自己」，等于没校验。
-# 改用两条更稳的判据，任一成立即认为是自己的：
-#   1) /proc/<pid>/root 等于 $R（或 $R 的 /data/data→/data/user/0 等价形式）
-#   2) 该进程的 root 下确实能读到本 rootfs 的 zserver 入口（兜住路径别名）
-# 若 root 链接含 "==deleted=="，直接判为孤儿。
+# 单个 pid 是否属于当前 rootfs（供 owns / orphan 判定共用）
+# 返回 0 属于；返回 1 不属于
+pid_owns_rootfs() {
+  p=$1
+  link=$(readlink "/proc/$p/root" 2>/dev/null) || link=""
+  case "$link" in
+    *==deleted==*) return 1 ;;                 # 卸载残留
+  esac
+  [ -n "$link" ] || return 1                    # 读不到就当不是
+  [ "$link" = "$R" ] && return 0
+  # 兼容 /data/data ↔ /data/user/0 的软链写法
+  if [ "$(printf '%s' "$link" | sed 's#/data/data/#/data/user/0/#')" = \
+       "$(printf '%s' "$R"   | sed 's#/data/data/#/data/user/0/#')" ]; then
+    return 0
+  fi
+  # 兜底：该进程 root 下能读到与本 rootfs 相同的入口文件
+  if [ -f "/proc/$p/root/opt/zserver/dist/entry-http.js" ] && \
+     [ -f "$R/opt/zserver/dist/entry-http.js" ]; then
+    return 0
+  fi
+  return 1
+}
+
+# 是否有**任意**一个 entry-http 属于当前 rootfs
 zserver_owns_rootfs() {
   for p in $(pgrep -f "entry-http" 2>/dev/null); do
-    link=$(readlink "/proc/$p/root" 2>/dev/null) || link=""
-    case "$link" in
-      *==deleted==*) continue ;;                 # 明确是卸载残留
-    esac
-    [ -n "$link" ] || continue                    # 读不到就当不是
-    # 直接相等，或仅差 /data/data 与 /data/user/0 这类软链形式
-    if [ "$link" = "$R" ]; then return 0; fi
-    if [ "$(printf '%s' "$link" | sed 's#/data/data/#/data/user/0/#')" = \
-         "$(printf '%s' "$R"   | sed 's#/data/data/#/data/user/0/#')" ]; then
-      return 0
-    fi
-    # 兜底：该进程 root 下能读到与本 rootfs 相同的入口文件，则视为同一套层
-    if [ -f "/proc/$p/root/opt/zserver/dist/entry-http.js" ] && \
-       [ -f "$R/opt/zserver/dist/entry-http.js" ]; then
-      return 0
-    fi
+    pid_owns_rootfs "$p" && return 0
   done
   return 1
 }
 
-# 杀掉不属于当前 rootfs 的孤儿 zserver（含它拉起的 agent 子进程）。
+# 杀掉**不属于**当前 rootfs 的 entry-http（可能同时存在多个，例如：
+# 覆盖安装后旧的还在跑、新的也起来了）。返回 0 表示确实杀了东西。
+#
+# 旧实现有两个洞：
+#   1) 只要有一个进程属于自己就整体放弃（zserver_owns_rootfs && return 1），
+#      于是「旧孤儿 + 新自己」并存的场景下孤儿永远清不掉；
+#   2) 真正清理时 kill 的是**全部** entry-http，会把自己人一起杀。
+# 现在改为逐进程判定：自己的留下、别人的杀掉。
 kill_orphan_zserver() {
-  [ "$(pgrep -f 'entry-http' 2>/dev/null | wc -l)" -gt 0 ] || return 1
-  # 先确认它们确实都不是我们的
-  zserver_owns_rootfs && return 1
+  orphans=""
   for p in $(pgrep -f "entry-http" 2>/dev/null); do
+    pid_owns_rootfs "$p" || orphans="$orphans $p"
+  done
+  [ -n "$orphans" ] || return 1
+  for p in $orphans; do
     pkill -TERM -P "$p" 2>/dev/null
     kill -TERM "$p" 2>/dev/null
   done
   sleep 2
-  for p in $(pgrep -f "entry-http" 2>/dev/null); do
+  for p in $orphans; do
+    kill -0 "$p" 2>/dev/null || continue        # 已经退出
     pkill -KILL -P "$p" 2>/dev/null
     kill -KILL "$p" 2>/dev/null
   done
-  # 孤儿拉起的 agent 也可能还在（它们同样挂在已删目录上）
-  pkill -f 'zbox/runtime/zcode\.cjs' 2>/dev/null
+  # 孤儿拉起的 agent 也可能还在（它们同样挂在已删目录上）。
+  # 只清「不是当前 rootfs 的」那些 server 拉起的 agent 无法精确区分，
+  # 这里保守跳过：agent 由 server 生命周期管理，server 被杀后它会自己退出。
   return 0
 }
 
