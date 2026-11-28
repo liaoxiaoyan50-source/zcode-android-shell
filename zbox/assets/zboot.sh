@@ -5,8 +5,6 @@
 #   %R%     -> rootfs 绝对路径
 #   %F%     -> App filesDir 绝对路径
 #   %WS%    -> 工作区挂载源（如 /storage/emulated/0/Zcode）
-#   %TOKEN% -> bridge 鉴权 token（App 随机生成，随环境注入 bridge 进程，
-#              并通过 WebView 加载 URL 的 ?token= 交给自家 UI）
 #
 # 所有步骤都必须输出可判定的标记（L2_INSTALLED / WS_MOUNT_FAILED 等），
 # 因为原先整条链用 2>/dev/null 静默，失败时用户只看到「server 就绪」，
@@ -15,7 +13,6 @@
 R=%R%
 F=%F%
 WS=%WS%
-TOKEN=%TOKEN%
 
 # 关键：把 R/F 解析成真实路径（去掉 /data/data → /data/user/0 软链）。
 # 实测 bind mount 挂在「真实路径」上时，通过软链路径访问是空的：
@@ -33,7 +30,7 @@ install_layer() {  # install_layer <ver文件> <tar文件> <标记前缀>
   TARBALL=$WS/$2
   INSTALLED=$R/opt/.$1
   NEED=0
-  if [ "$2" = "layer2.tar.gz" ] && [ ! -f $R/opt/zbox/bin/zbox-bridge.sh ]; then NEED=1; fi
+  if [ "$2" = "layer2.tar.gz" ] && [ ! -f $R/opt/zbox/runtime/zcode.cjs ]; then NEED=1; fi
   if [ "$2" = "layer3.tar.gz" ] && [ ! -f $R/opt/zserver/bin/zserver.sh ]; then NEED=1; fi
   if [ -f "$VFILE" ] && { [ ! -f "$INSTALLED" ] || ! cmp -s "$VFILE" "$INSTALLED"; }; then
     NEED=1; echo "${3}_VERSION_DRIFT"
@@ -70,7 +67,7 @@ ln -s /dev/pts/ptmx $R/dev/ptmx
 # 自检：拿不到 ptmx 节点就明确报出来（否则终端只会报 forkpty failed）
 if [ -e $R/dev/pts/ptmx ]; then echo PTY_READY; else echo PTY_MISSING; fi
 
-# ---------- 2. Layer2（node + zcode + bridge）----------
+# ---------- 2. Layer2（node + zcode）----------
 install_layer layer2.ver layer2.tar.gz L2
 
 # ---------- 3. Layer3（官方 server + web UI）----------
@@ -151,19 +148,52 @@ else
   echo CREDENTIAL_SECRET_EXISTS
 fi
 
+# ---------- 4.9 清理历史遗留的兜底桥（必须在拉起 zserver 之前）----------
+# 32123 bridge 与它自带的前端已于 2026-11-28 整体移除（WebView 只加载官方 UI）。
+# 但老设备装过的 layer2 里仍留有 /opt/zbox/bin/{bridge.cjs,zbox-bridge.sh}，
+# 旧脚本/旧进程拉起它会 spawn 第二个 agent（约 1G 内存），与官方 server 抢内存。
+#
+# 为什么放在第 5 步之前：放在后面就等于「先把 zserver 拉起来、再制造双 agent 窗口」，
+# 正是这段清理要消除的那个窗口。
+#
+# 为什么先杀子进程再杀父：bridge.cjs 自身没有信号处理器、也不向子进程转发信号，
+# 只 kill 父进程会把 `zcode.cjs app-server` 交给 init 收养 —— 内存根本没回收，
+# 却打出一个「已收敛」的标记。所以按 PPID 先清子进程。
+#
+# 标记必须无条件输出（脚本头约定）：任何分支下恰好打印一条 BRIDGE_LEGACY_*。
+if pgrep -f "bin/bridge[.]cjs" >/dev/null 2>&1; then
+  for p in $(pgrep -f "bin/bridge[.]cjs"); do
+    pkill -TERM -P "$p" 2>/dev/null
+    kill -TERM "$p" 2>/dev/null
+  done
+  sleep 1
+  if pgrep -f "bin/bridge[.]cjs" >/dev/null 2>&1; then
+    for p in $(pgrep -f "bin/bridge[.]cjs"); do
+      pkill -KILL -P "$p" 2>/dev/null
+      kill -KILL "$p" 2>/dev/null
+    done
+    echo BRIDGE_LEGACY_KILLED
+  else
+    echo BRIDGE_LEGACY_STOPPED
+  fi
+else
+  echo BRIDGE_LEGACY_ABSENT
+fi
+
 # ---------- 5. 官方 server（3030）----------
 # 端口写死说明：真实端口硬编码在 layer3 内 zserver.sh（PORT=3030），root 侧
 # 两处 grep 与 conf 的「单一来源」尚未打通（见审查报告「配置漂移」条目）——
 # 改端口需三处同改，否则 Java 探测新端口而服务仍听旧端口。
 # 竞态修复：原先 nohup 拉起后毫秒级重查 3030（node bind 需秒级）必然查不到，
-# 导致兜底桥被拉起、双 agent 并存约 1G 内存（实测 13:14:59 同秒发生）。
-# 现改为「拉起后轮询等端口就绪（最长 20s）再判 ZSERVER_UP」。
+# 会被判成「没起来」（当时还会因此拉起兜底桥，双 agent 并存约 1G 内存；
+# 兜底桥已于 2026-11-28 移除，只剩官方 UI）。
+# 现改为「拉起后轮询等端口就绪（最长 60s）再判 ZSERVER_UP」。
 wait_zserver_port() {
   i=0
   # 4.0.0 冷启动明显更慢（要初始化 project-storage、provider registry、
   # 还会做一次 workspace presentation 扫描，实测首次 20~40s）。原先 20s
-  # 上限会把「还在起」误判成 START_TIMEOUT，进而拉起兜底桥并跳过
-  # WS_NS 补挂 —— 表现为工作区空空、双 agent 并存。放宽到 60s。
+  # 上限会把「还在起」误判成 START_TIMEOUT 并跳过 WS_NS 补挂 ——
+  # 表现为工作区空空。放宽到 60s。
   while [ $i -lt 60 ]; do
     command -v ss >/dev/null 2>&1 && ss -ltn 2>/dev/null | grep -q ':3030 ' && return 0
     # 进程已退出就别等了（启动即崩）
@@ -178,7 +208,7 @@ if command -v ss >/dev/null 2>&1 && ss -ltn 2>/dev/null | grep -q ':3030 '; then
   ZSERVER_UP=1; echo ZSERVER_RUNNING
 elif [ -f $R/opt/zserver/bin/zserver.sh ]; then
   if pgrep -f "entry-http" >/dev/null 2>&1; then
-    # 进程活着但端口未绑 = 正在冷启动：等它就绪，而不是判失败去拉兜底桥
+    # 进程活着但端口未绑 = 正在冷启动：等它就绪，而不是判失败
     wait_zserver_port && ZSERVER_UP=1 && echo ZSERVER_READY_AFTER_WAIT \
       || echo ZSERVER_START_TIMEOUT
   else
@@ -231,23 +261,6 @@ elif pgrep -f "entry-http" >/dev/null 2>&1; then
   # 端口还没通但进程在：也先把工作区挂进它的命名空间。
   # 挂载与 server 是否 ready 无关，早挂省得用户看到空工作区。
   mount_workspace_in_server_ns
-fi
-
-# ---------- 6. bridge（32123，仅兜底模式）----------
-# 内存优化：官方 server 就绪（ZSERVER_UP=1，含冷启动等待）时收敛旧桥——
-# 旧桥会 spawn 第二个 agent（约 1G 内存），是发烫卡顿的推手之一。
-# 旧桥只在 server 确认没起来时才作为兜底拉起。
-if [ "$ZSERVER_UP" = "1" ]; then
-  pgrep -f "bin/bridge[.]cjs" >/dev/null 2>&1 \
-    && { pkill -f "bin/bridge[.]cjs" 2>/dev/null; echo BRIDGE_STOPPED_FOR_MEMORY; } \
-    || echo BRIDGE_NOT_RUNNING
-else
-  if ! pgrep -f "bin/bridge[.]cjs" >/dev/null 2>&1; then
-    nohup chroot $R /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-      HOME=/root TERM=xterm LANG=C.UTF-8 ZBOX_BRIDGE_TOKEN="$TOKEN" /opt/zbox/bin/zbox-bridge.sh \
-      > $F/bridge.log 2>&1 &
-    echo BRIDGE_STARTED_FALLBACK
-  else echo BRIDGE_RUNNING; fi
 fi
 
 echo BOOT_SCRIPT_DONE
