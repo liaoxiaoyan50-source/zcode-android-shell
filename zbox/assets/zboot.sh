@@ -33,19 +33,30 @@ install_layer() {  # install_layer <ver文件> <tar文件> <标记前缀>
   PRESENT=0
   if [ "$2" = "layer2.tar.gz" ] && [ -f $R/opt/zbox/runtime/zcode.cjs ]; then PRESENT=1; fi
   if [ "$2" = "layer3.tar.gz" ] && [ -f $R/opt/zserver/bin/zserver.sh ]; then PRESENT=1; fi
+  # 是否由 APK 内置安装（Java 侧装成功后写这个标记）。
+  # 有标记 ⇒ 层的权威来源是 APK，工作区里的 tar 一律当陈旧残留处理。
+  # 为什么需要这个标记：工作区常留有旧版 tar（用户手工放的/上一版分发的），
+  # 它的版本戳与 APK 内置戳必然不同 → 会被判 VERSION_DRIFT → 用旧包把新层覆盖。
+  # 实测事故：装上内置三层的新 APK 后，rootfs 里仍是 275MB 未瘦身旧层（2197 个 .map），
+  # 就是因为 App 无权删 /storage 下的文件（Java File.delete 静默失败），
+  # 于是 zboot 又拿工作区旧包盖了一遍。
+  BUNDLED=0
+  [ -f $R/opt/.$1.bundled ] && BUNDLED=1
   NEED=0
   if [ "$PRESENT" = "0" ]; then NEED=1; fi
   if [ -f "$VFILE" ] && { [ ! -f "$INSTALLED" ] || ! cmp -s "$VFILE" "$INSTALLED"; }; then
-    NEED=1; echo "${3}_VERSION_DRIFT"
+    if [ "$BUNDLED" = "1" ] && [ "$PRESENT" = "1" ]; then
+      # 层来自 APK 且已在位：工作区的戳是陈旧残留，不许据此重装
+      echo "${3}_IGNORED_STALE_WORKSPACE"
+    else
+      NEED=1; echo "${3}_VERSION_DRIFT"
+    fi
   fi
   if [ "$NEED" = "1" ]; then
     if [ -f "$TARBALL" ]; then
       tar -xzf "$TARBALL" -C $R && cp "$VFILE" "$INSTALLED" 2>/dev/null && echo "${3}_INSTALLED"
     elif [ "$PRESENT" = "1" ]; then
       # 工作区没有 tar，但层已经在（来自 APK 内置安装）：**保留不动**。
-      # 这是「装一个 APK 就能用」的关键分支：新 APK 带进来的层版本戳比工作区里
-      # 遗留的旧戳新，上面会判出 VERSION_DRIFT；若这里还按老逻辑报 NOT_FOUND，
-      # 轻则 Java 侧把整个启动判成失败，重则（tar 存在时）拿工作区旧包覆盖新层。
       # 保留既有层 + 把戳对齐到工作区，避免下次启动反复判漂移。
       cp "$VFILE" "$INSTALLED" 2>/dev/null
       echo "${3}_KEPT_BUNDLED"

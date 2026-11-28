@@ -341,6 +341,9 @@ public class MainActivity extends Activity {
             String current = ZBoxUtil.readHead(installedVer, 64);
             if (bundledVer.equals(current)) {
                 log(name + "：已是当前版本（" + bundledVer + "）");
+                // 戳已一致但标记可能还缺（上一版 APK 装的，没有这个标记）：
+                // 补上，否则 zboot 仍可能被工作区旧戳误导去重装。
+                writeVersionStamp(new File(rootfsDir, "opt/." + verName + ".bundled"), "1");
                 removeWorkspaceLayer(tarName, verName);
                 return;
             }
@@ -370,6 +373,9 @@ public class MainActivity extends Activity {
             // 版本戳落到 zboot.sh 读的那个位置，并保证 App 进程之后也能读到
             // （applyCachePolicy 靠它判断要不要清 WebView 缓存）。
             writeVersionStamp(installedVer, bundledVer);
+            // 标记「本层来源 = APK 内置」：zboot.sh 见到它就忽略工作区里陈旧的
+            // tar/戳，不再拿旧包覆盖。见 zboot.sh install_layer 的 BUNDLED 分支。
+            writeVersionStamp(new File(rootfsDir, "opt/." + verName + ".bundled"), "1");
             log(name + " 安装完成（" + bundledVer + "）");
             removeWorkspaceLayer(tarName, verName);
         } catch (Exception e) {
@@ -381,16 +387,27 @@ public class MainActivity extends Activity {
     /**
      * 删掉工作区里同层的 tar 与版本戳，避免 zboot.sh 拿旧包覆盖刚装好的新层。
      *
-     * 只在「APK 内置层已装好」后调用。失败只记日志——删不掉最坏是被旧包覆盖，
-     * 与不删的现状等价，不该因此中断启动。
+     * 为什么必须用 su 而不是 File.delete()：
+     *   /storage/emulated/0 是 FUSE 挂载，目录属主是 media_rw(1023) 组 + emulated uid，
+     *   与 App 自己的 uid 不同。实测 App 直接 File.delete() 删不掉
+     *   ——「删了」是静默失败（返回 false），随后 zboot.sh 照旧拿工作区旧包把新层覆盖，
+     *   表现为：装的是新 APK、跑的是旧层（rootfs 里 275MB 未瘦版 + 2197 个 .map）。
+     *   这里改用 `su -c rm -f`，root 才删得掉。
+     *
+     * 只在「APK 内置层已装好」后调用。失败只记日志——删不掉最坏是被旧包覆盖。
      */
     void removeWorkspaceLayer(String tarName, String verName) {
-        File ws = new File(WORKSPACE_SRC);
-        for (String n : new String[]{tarName, verName}) {
-            File f = new File(ws, n);
-            if (!f.exists()) continue;
-            if (f.delete()) log("已清理工作区旧 " + n + "（改用 APK 内置层）");
-            else log("warn: 无法删除工作区 " + f + "（若启动用的是旧层，请手动删除）");
+        try {
+            String cmd = "rm -f '" + WORKSPACE_SRC + "/" + tarName + "' '"
+                    + WORKSPACE_SRC + "/" + verName + "'";
+            String r = su(writeScript("zrm_ws.sh", "#!/system/bin/sh\n" + cmd + "\necho RM_DONE\n"));
+            if (r.contains("RM_DONE")) {
+                log("已清理工作区旧 " + tarName + "/" + verName + "（改用 APK 内置层）");
+            } else {
+                log("warn: 清理工作区 " + tarName + " 失败：" + firstLine(r));
+            }
+        } catch (Exception e) {
+            log("warn: 清理工作区 " + tarName + " 异常：" + e);
         }
     }
 
