@@ -23,7 +23,7 @@ chroot Ubuntu (filesDir/rootfs)
 | 层 | 内容 | 大小 | 来源 |
 |---|---|---|---|
 | layer1 | Ubuntu 24.04.5 arm64 base rootfs | 121MB | Ubuntu 官方 + 补装 git/curl |
-| layer2 | `/opt/zbox`：Node 24 + zcode.cjs + 内置插件 + bridge | 89MB | ZCode 官方 deb |
+| layer2 | `/opt/zbox`：Node 24 + zcode.cjs + 内置插件 | 89MB | ZCode 官方 deb |
 | layer3 | `/opt/zserver`：官方 server dist + web dist + 依赖 | 57MB | 本地 `pnpm build` |
 
 `layer1` 打进 APK；`layer2`/`layer3` 放在内部存储 `/storage/emulated/0/Zcode/`，
@@ -34,7 +34,7 @@ chroot Ubuntu (filesDir/rootfs)
 ## 1. 先决条件
 
 - **设备**：Android arm64，**已 root**（KernelSU / Magisk 均可，需要 `su`）
-- **端口**：3030（zserver）、32123（bridge 兜底，通常不启用）
+- **端口**：只有 3030（zserver）。32123 bridge 与其自带前端已于 2026-11-28 移除
 - **磁盘**：约 1.5GB 可用（rootfs 390MB 解压 + node_modules）
 - **构建机**：Linux x64/arm64 或 Termux，需要：
   - JDK 17
@@ -64,7 +64,7 @@ https://github.com/<you>/zcode-android-shell/releases/download/apk-latest/zbox-d
 **工作流做了什么**：
 1. 装 JDK 17 + Google 官方 cmdline-tools 的 build-tools 34（apt 的 29 没有 d8）
 2. 从 Release `layer1-runtime` 拉 121MB rootfs
-3. 跑 31 项单元测试（失败即中止）
+3. 跑 20 项单元测试（失败即中止）
 4. `aapt2 link`（含 assets）→ `javac` → `d8` → `zipalign` → `apksigner`
 5. 校验 `targetSdk=28` 且 assets 里确有 layer1/zboot.sh
 6. 发布到 Release 附件
@@ -181,9 +181,15 @@ sudo rm -rf $ROOTFS
 sh .zbox-build/publish-layer1.sh      # 上传到 Release，供 CI 使用
 ```
 
-### 4.2 重建 layer2（Node + agent + bridge）
+### 4.2 重建 layer2（Node + agent）
 
-从 ZCode 官方 deb 提取，只替换 `runtime/`，保留 `bin/`（自家 bridge）和 `node/`：
+从 ZCode 官方 deb 提取，只替换 `runtime/`，保留 `node/`。
+
+> 2026-11-28 起 layer2 不再包含 `opt/zbox/bin/{bridge.cjs,zbox-bridge.sh}`。
+> 老设备盘上可能仍有这两个文件（`tar -xzf` 只覆盖同名文件、不删文件），但不会再被
+> 拉起：`zboot.sh` 第 4.9 步（在拉起 zserver **之前**）先杀 bridge 的子进程再杀
+> 自身，打印 `BRIDGE_LEGACY_STOPPED` / `_KILLED` / `_ABSENT`。要彻底清盘，
+> 用 `.zbox-build/repack-layer23.sh` 重打 layer2（它打包前会 `rm -f` 这两个文件）。
 
 ```sh
 # 1) 下载官方 4.0.0 arm64 deb（约 195MB）
@@ -192,15 +198,14 @@ curl -L -o zc4.deb \
 dpkg-deb -x zc4.deb zc4x
 # 官方 agent 在 resources/glm/：zcode.cjs + packages/ + node-runtime/
 
-# 2) 解出现有 layer2（若还有备份），或从 APK assets 结构重建 bin/ + node/
+# 2) 解出现有 layer2（若还有备份），或从 APK assets 结构重建 node/
 mkdir -p l2/opt/zbox/runtime
 tar cf - -C zc4x/opt/ZCode/resources/glm zcode.cjs packages node-runtime \
   | tar xf - -C l2/opt/zbox/runtime
 cp zc4x/opt/ZCode/resources/config/provider/zcode-builtin.json l2/opt/zbox/runtime/provider/
 
 # 3) 拷入 Node 24（可复用 layer2 备份里的 opt/zbox/node）
-# 4) 拷入自家 bridge：zbox-bridge/bin/bridge.cjs + zbox-bridge.sh → l2/opt/zbox/bin/
-# 5) 打包
+# 4) 打包（没有 bridge 步骤了：自带前端与 bridge 已移除）
 cd l2 && tar -czf ../layer2.tar.gz opt
 ```
 
@@ -306,12 +311,24 @@ export ZCODE_AGENT_SERVER_ARGS_JSON='["/opt/zbox/runtime/zcode.cjs","app-server"
 
 ## 6. 登录凭据怎么办
 
-WebView 里无法完成 OAuth 回调（`zcode://` scheme 打不开）。两种办法：
+**首选：在壳内直接登录。** 授权完成后网站回跳 `zcode://oauth/callback?code=…`，
+这个 scheme WebView 自己打不开，但壳会**拦截**它：
+`MainActivity.shouldOverrideUrlLoading` 存下原始 URL → 带 cache-buster 重载
+`http://127.0.0.1:3030/` → `onPageFinished` 后轮询探测页面上的
+`window.__zboxOAuthHandler`（最多 8 次 × 400ms，覆盖 React 挂载窗口）→ 把 URL
+交给它，由前端 `oauthService.handleCallback` 经 WebSocket RPC 向 server 兑换 token。
 
-1. **从桌面版播种**：把桌面版 `~/.zcode/` 下的
-   `credentials.json`、`credential-secret`、`provider_config.json`
-   复制到设备的 `rootfs/root/.zcode/`。
-2. **用远控页面登录**：先在壳外（浏览器）登录一次，再拷贝凭据。
+> 这条链路成立的前提是 **layer3 的 web bundle 打了 OAuth 钩子补丁**
+> （`web/assets/index-*.js` 里搜得到 `__zboxOAuthHandler`）。
+> 用官方原包重建 layer3 而没打这个补丁时，钩子不存在，壳会打
+> `⚠ OAuth 钩子未就绪（重试耗尽）`，此时才需要下面的凭据播种。
+
+**兜底：从桌面版播种**（仅当上一条走不通）——把桌面版 `~/.zcode/` 下的
+`credentials.json`、`credential-secret`、`provider_config.json`
+复制到设备的 `rootfs/root/.zcode/`。
+
+> 曾经的 32123 bridge 前端也自带一套 `/login` 流程，但它已被删除：
+> 该模式下 OAuth 回调会被重载到 bridge 端口并 404，本身就走不通。
 
 ---
 
@@ -328,6 +345,8 @@ WebView 里无法完成 OAuth 回调（`zcode://` scheme 打不开）。两种�
 | 会话能建 | UI 发一句话 | 有回复（不是 `remote-project-required`） |
 | 归档能用 | 点归档 | 任务从列表消失（不是静默失败） |
 | 侧栏能切 | 音量上键 | 侧栏开合 |
+| 旧桥已收敛 | boot.log 里搜 `BRIDGE_LEGACY_` | 恰好一条，且为 `_ABSENT` 或 `_STOPPED` 或 `_KILLED` |
+| 没有第二个 agent | `su -c 'pgrep -af "zcode.cjs app-server"'` | 只有官方 server 拉起那一个 |
 
 ---
 

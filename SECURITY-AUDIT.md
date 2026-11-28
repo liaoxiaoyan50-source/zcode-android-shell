@@ -5,6 +5,12 @@
 - **工具**：Mimosa 1.0.4（Native 引擎；外部 Semgrep 不可用）
 - **审计人**：ZCode（AI）+ 人工逐条核实
 
+> **2026-11-28 后续变更**：32123 `bridge` 及 `assets/www` 自带前端已整体删除
+> （WebView 只加载官方 3030 UI）。本报告中涉及 `bridge.cjs` / `zbox-bridge.sh` /
+> `originAllowed` / token 注入的条目属**历史记录**，对应代码已不存在；设备上
+> layer2 里的旧副本由 `zboot.sh` 第 6 步 `pkill` 收敛。删除后的攻击面变化：
+> 不再有监听 loopback 的自研 HTTP 服务，跨域/token/CORS 一类风险随之消失。
+
 ---
 
 ## 结论
@@ -112,7 +118,7 @@ Mimosa 把「带变量的 rm -rf」当作注入模式，属启发式误报。
 
 ---
 
-## 三、`bridge.cjs` 专项审计（原始审计的覆盖缺口）
+## 三、`bridge.cjs` 专项审计（原始审计的覆盖缺口）【历史记录，代码已于 2026-11-28 删除】
 
 `bridge.cjs` 是本项目唯一处理**外部 HTTP 请求**的代码（监听 `127.0.0.1:32123`），风险权重最高。Mimosa 不支持 `.cjs` 扩展名，用 `scan --stdin javascript` 补扫，报 **8 条高危**。
 
