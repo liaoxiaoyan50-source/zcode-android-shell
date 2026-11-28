@@ -59,6 +59,8 @@ public class MainActivity extends Activity {
     int loginRecheck = 0;
     /** 授权跳转兜底的轮询计数：见 scheduleOAuthNudge */
     int oauthNudgeTicks = 0;
+    /** 已经接管过导航的授权 URL：同一 URL 只接管一次，防止反复 loadUrl 形成循环 */
+    String nudgeTakenFor = null;
 
     /**
      * 接收 zcode:// OAuth 回调（配合 AndroidManifest 里的 intent-filter）。
@@ -593,6 +595,10 @@ public class MainActivity extends Activity {
             if (!value.contains("URL:")) return;
             String raw = value.substring(value.indexOf("URL:") + 4).replace("\"", "").trim();
             if (raw.isEmpty()) return;
+            // 同一个授权 URL 只接管一次：否则每次轮询都会 loadUrl，
+            // 页面被反复重载，用户永远来不及在授权页点「继续」。
+            if (raw.equals(nudgeTakenFor)) return;
+            nudgeTakenFor = raw;
             log("⚠ 前端未自动跳转授权页，壳侧接管导航");
             if (web != null) web.loadUrl(raw);
         });
@@ -624,19 +630,35 @@ public class MainActivity extends Activity {
                 // 先看是不是「授权页没跳过去」：前端停在等待态但已拿到授权链接。
                 // 这是真机实测到的主故障，比「登录没生效」更早发生，优先处理。
                 nudgeOAuthIfStuck();
-                // 再等一轮：可能是 RPC 还没回来，重载太早会中断正在进行的兑换
-                loginRecheck++;
-                if (loginRecheck <= 1) {
-                    log("登录状态尚未生效，稍后自动刷新…");
-                    ui.postDelayed(MainActivity.this::verifyLoginSettled, 5000);
-                } else {
-                    log("登录状态未生效，正在刷新界面…");
-                    loginRecheck = 0;
-                    if (web != null) {
-                        web.loadUrl("http://127.0.0.1:" + loadedPort
-                                + "/?zbc=" + System.currentTimeMillis());
-                    }
-                }
+                // 判定当前是否处在「授权进行中」：页面停在等待态、或已经跳到授权站。
+                // 这种情况下**绝不能重载**——重载会把人从授权流程里踢回登录页，
+                // 然后 nudge 又把他推去授权页，形成「跳过去→被打回→再跳」的死循环
+                // （真机实测：接管导航后 2.7 秒就收到 zcode:// 回调，用户根本来不及点「继续」）。
+                web.evaluateJavascript(
+                        "(function(){var t=document.body?document.body.innerText:'';"
+                        + "var h=location.href;"
+                        + "if(h.indexOf('zchat.z.ai')>=0||h.indexOf('chat.z.ai')>=0)return 'IN_AUTH';"
+                        + "if(t.indexOf('等待浏览器')>=0||t.indexOf('Waiting for browser')>=0)return 'IN_AUTH';"
+                        + "return 'IDLE';})()",
+                        inner -> {
+                            if (inner != null && inner.contains("IN_AUTH")) {
+                                log("授权进行中，暂停自动刷新以免打断");
+                                loginRecheck = 0;
+                                return;   // 不重载，等用户完成授权
+                            }
+                            loginRecheck++;
+                            if (loginRecheck <= 1) {
+                                log("登录状态尚未生效，稍后自动刷新…");
+                                ui.postDelayed(MainActivity.this::verifyLoginSettled, 5000);
+                            } else {
+                                log("登录状态未生效，正在刷新界面…");
+                                loginRecheck = 0;
+                                if (web != null) {
+                                    web.loadUrl("http://127.0.0.1:" + loadedPort
+                                            + "/?zbc=" + System.currentTimeMillis());
+                                }
+                            }
+                        });
             } else {
                 log("登录已完成 ✓");
                 loginRecheck = 0;
@@ -738,6 +760,10 @@ public class MainActivity extends Activity {
                 super.onPageFinished(v, url);
                 // 每帧都装一次：有些导航是整页 reload，注入的脚本会丢。
                 // 目的见 installOAuthJumpGuard 的注释。
+                // 已经到达授权站：清掉「已接管」标记，下一次登录才能再次接管
+                if (url != null && (url.contains("zchat.z.ai") || url.contains("chat.z.ai"))) {
+                    nudgeTakenFor = null;
+                }
                 installOAuthJumpGuard(v);
                 // 独立兜底：不等 OAuth 回调（那个只在 zcode:// 回来后才触发）。
                 // 用户点「浏览器授权登录」后若前端没跳走，这里 3 秒后会接管导航。
