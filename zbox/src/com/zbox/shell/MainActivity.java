@@ -61,10 +61,21 @@ public class MainActivity extends Activity {
     /**
      * 接收 zcode:// OAuth 回调（配合 AndroidManifest 里的 intent-filter）。
      *
-     * 为什么需要：授权页现在改成在系统浏览器里打开（见 onCreateWindow），
-     * 用户在浏览器里点「允许」后，网站会跳 zcode://oauth/callback?code=...，
-     * 由系统把这个 intent 交回本 App。没有这条链路，浏览器端授权完也没人接收，
-     * 表现就是「授权完一直停在这个页面」。
+     * 定位：**兜底路径，不是主链路**。
+     *
+     * 主链路（官方 v4.0.0 的设计，见 packages/web/src/auth/webAuthService.ts）：
+     *   点「浏览器授权登录」→ `window.location.assign(authorizeUrl)` 当前页跳转
+     *   → chat.z.ai 授权 → HTTP 重定向回 zcode.z.ai/remote/v4?code=...
+     *   → WebCallbackPage.handleCallback(window.location.href) 收尾。
+     *   全程在 WebView 内、走 http(s)，**不经过 zcode://**。
+     *
+     * 本方法存在的原因：官方桌面端用 zcode://oauth/callback 作为 redirectUri，
+     * 若某条路径（旧版本 bundle、或 layer3 未打 OAuth 钩子补丁）回落到该 scheme，
+     * 没有 intent-filter 就会「没有应用可处理此操作」而卡住。补上是防御性的。
+     *
+     * 注意：不要把主链路改回「打开系统浏览器」——官方 v4.0.0 的注释明确写了
+     * 3.18 用 window.open 会导致 App 内置浏览器里弹窗为 null 而登录失败，
+     * 他们就是为此才改成同页跳转的。
      *
      * singleTask + 已存在的实例 → 走这里；首次冷启动则走 onCreate 里的 handleIntent。
      */
@@ -725,9 +736,20 @@ public class MainActivity extends Activity {
                 if (resultMsg == null) return false;
                 try {
                     WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
-                    final WebView proxy = new WebView(MainActivity.this);
+                    final WebView proxy = new WebView(getApplicationContext());
                     final java.util.concurrent.atomic.AtomicBoolean once =
                             new java.util.concurrent.atomic.AtomicBoolean(false);
+                    // 兜底回收：take() 只在「拿到 http(s)/zcode 目标」时才会 destroy。
+                    // 若 window.open 的目标一直触发不到这两个回调（例如被拦在 about:blank、
+                    // 或用户很快切走导致导航取消），proxy 会一直持有 WebView 与其 Context。
+                    // 用 getApplicationContext() 构造已经避免泄漏 Activity，
+                    // 这里再加一个 5s 超时，无论如何都回收，防止长期累积。
+                    final Runnable reaper = () -> {
+                        if (once.compareAndSet(false, true)) {
+                            try { proxy.destroy(); } catch (Exception ignored) {}
+                        }
+                    };
+                    ui.postDelayed(reaper, 5000);
                     proxy.setWebViewClient(new WebViewClient() {
                         private void take(String url) {
                             if (!once.compareAndSet(false, true)) return;
@@ -894,7 +916,23 @@ public class MainActivity extends Activity {
                 t.start();
             }
         } catch (Exception ignored) {}
-        if (web != null) web.destroy();
+        // 清掉所有延迟回调：它们都持有 Activity 强引用（MainActivity.this::xxx），
+        // Activity 销毁后若仍排队，会在已 destroy 的 WebView 上执行 evaluateJavascript，
+        // 轻则 logcat 刷 "WebView.destroy() called but WebView is still doing work"，
+        // 重则抛 IllegalStateException。用 removeCallbacksAndMessages(null) 一次清干净。
+        try {
+            if (ui != null) ui.removeCallbacksAndMessages(null);
+        } catch (Exception ignored) {}
+        if (web != null) {
+            try {
+                web.stopLoading();
+                web.setWebChromeClient(null);
+                web.setWebViewClient(new WebViewClient());   // 先摘掉自定义 client，避免销毁期间回调
+                web.destroy();
+            } catch (Exception e) {
+                Log.w(TAG, "销毁 WebView 失败：" + e);
+            }
+        }
         super.onDestroy();
     }
 
