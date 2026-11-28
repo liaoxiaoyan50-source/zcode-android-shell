@@ -258,6 +258,23 @@ public class MainActivity extends Activity {
             if (r2.contains("L2_KEPT_BUNDLED")) log("Layer2 沿用 APK 内置版本");
             if (r2.contains("L3_INSTALLED")) log("Layer3（官方 server+UI）安装完成（工作区来源）");
             if (r2.contains("L3_KEPT_BUNDLED")) log("Layer3 沿用 APK 内置版本");
+            // 这几个标记原先完全静默，出事时日志里什么都看不到，只能靠猜：
+            //   IGNORED_STALE_WORKSPACE —— 工作区旧包被正确忽略（这是好事，要说出来）
+            //   ZSERVER_START_TIMEOUT   —— 冷启动超时（下一步会像「server 未就绪」一样失败）
+            //   ZSERVER_PORT_FOREIGN    —— 3030 被别的程序占了（不是我们的老进程）
+            //   ZSERVER_ORPHAN_KILLED   —— 清掉了卸载残留的孤儿 zserver（之前 404 的根因）
+            if (r2.contains("L2_IGNORED_STALE_WORKSPACE") || r2.contains("L3_IGNORED_STALE_WORKSPACE")) {
+                log("已忽略工作区旧层包（以 APK 内置层为准）");
+            }
+            if (r2.contains("ZSERVER_ORPHAN_KILLED")) {
+                log("已清理残留的旧 server 进程（上次卸载遗留），正在重启");
+            }
+            if (r2.contains("ZSERVER_PORT_FOREIGN")) {
+                log("⚠ 端口 " + ZSERVER_PORT + " 被其他程序占用，官方 UI 可能打不开");
+            }
+            if (r2.contains("ZSERVER_START_TIMEOUT")) {
+                log("⚠ 官方 server 启动超时（详见下方 zserver.log）");
+            }
             // 没有官方 server 层就直接失败：兜底 UI 已移除，再等等也只是空等 60s
             if (r2.contains("NO_ZSERVER")) {
                 fail("缺少 layer3（官方 server + web UI）\n"
