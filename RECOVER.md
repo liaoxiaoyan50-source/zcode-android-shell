@@ -447,3 +447,34 @@ python3 cdp.py eval 'JSON.stringify(innerWidth)'   # 执行 JS
 - **缓存判据依赖 layer3 版本戳**：如果你手工改 `web/` 下的资源又保留了旧 mtime
   （例如用 `cp -p` / `tar --touch` 覆盖），判据不变就不会清缓存，
   表现为「改了资源但界面没变」。此时重装 layer3 或改一下 index.html 的 mtime 即可。
+- **首次启动可能长时间转圈**：新建任务页要等 `client-scenes.list`、
+  `provider-settings.refresh` 等**串行外网请求**，实测单个 7-11 秒。
+  账号没有订阅（`entitled:false`）时 `provider-settings.refresh` 还会反复重试，
+  几个请求叠在一起会让界面转圈十几秒以上。数据缓存建立后恢复正常（实测重启 2 次不再出现）。
+  **不要误判为卡死**；实在等不出来就杀 App 重开（缓存已落盘，第二次会快）。
+- **「没有可用模型」= 账号没订阅**，不是 bug：UI 读的是
+  `zcode:usage-entitlement:subscription-v2:account:zai-*-plan` 的 `entitled` 字段，
+  由服务端 `/api/v1/zcode-plan/billing/{current,balance}` 的 plans/entitlements 决定，
+  客户端无法绕过。换有订阅的账号，或配自定义 provider（自带 API key）。
+
+### 9.1 日志里这些「错误」不是 bug（别照着去修）
+
+排查时容易把官方降级路径当成故障。以下几条实测确认**功能正常**：
+
+| 日志 | 真相 |
+|---|---|
+| `ZCode Agent runtime is not running` | agent 是 server 的 **stdio 子进程**（`--stdio`），不以独立 `zcode.cjs` 出现在进程表；启动瞬间打这行属正常时序，随后全部 OK |
+| `Error: Usage: pty.resize(fd, cols, rows, ...)` | 调用方传了非整数 cols/rows，只在窗口 resize 时出现；PTY 本身正常（实测 `chroot ... node -e pty.spawn` → exit 0 / `TERM_OK`）|
+| `读取 task index meta_json 非法` | 官方 `taskIndexRepo.ts` 的既有降级路径：解析失败返回 `title:""` / `createdAt:0` 兜底结构 + `logger.warn`；UI 会正确过滤这类空记录 |
+| `marketing-touch.query FAIL` ZodError | 官方营销推送接口，离线环境拿不到 locale，每分钟 1 次，不影响任何功能 |
+| `Unknown channel: window-controller` | 前端补丁（`controller:void 0`）生效后**已消失**；出现说明 layer3 的 bundle 没打该补丁 |
+
+### 9.2 诊断工具的两个坑（我踩过，会得出完全错误的结论）
+
+1. **`nsenter -t <pid> -m` 只能切 mount namespace，切不到 chroot 的 root**。
+   想读 server 在 chroot 里看到的内容，必须走 `/proc/<pid>/root/...`。
+   用 `nsenter -m` 后执行 `ls /` 会看到 Android 的 `/`（有 apex/acct），
+   据此判断「挂载失败」是错的。
+2. **`tasks-index.sqlite` 的 WAL 可能远大于主库**（实测 786KB vs 274KB）。
+   只拷主库会读到「0 行」，得出「任务没持久化」的错误结论。
+   必须连 `-wal`/`-shm` 一起复制，或让 sqlite 正常打开。
