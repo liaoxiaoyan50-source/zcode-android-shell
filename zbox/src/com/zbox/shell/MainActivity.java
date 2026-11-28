@@ -541,95 +541,130 @@ public class MainActivity extends Activity {
      * 判据用登录页特有的按钮文案（「浏览器授权登录」），命中才重载：
      * 不命中的情况（已经进了主界面）绝不能刷新，否则会把用户正在看的会话打断。
      */
+    /** OAuth 桥的上游响应。只承载 JSON/HTML 小响应，限制 1MB，避免异常膨胀。 */
+    static final class OAuthResult {
+        final int status;
+        final String contentType;
+        final byte[] body;
+        OAuthResult(int status, String contentType, byte[] body) {
+            this.status = status; this.contentType = contentType; this.body = body;
+        }
+    }
+
     /**
-     * 把 /api/v1/oauth/cli/* 转发到 https://zcode.z.ai，原样回传状态码与响应体。
-     *
-     * shouldInterceptRequest 在 WebView 的 IO 线程被调用，允许同步阻塞，
-     * 所以这里直接做阻塞式 HTTP（不走线程池），避免返回 null 导致页面再打本地 404。
+     * 同步请求固定上游 https://zcode.z.ai。
+     * JavascriptInterface 在 JavaBridge 线程执行，因此这里允许阻塞；
+     * 只透传 Authorization/Content-Type/Accept，不转发 Cookie 或 Host。
      */
-    private android.webkit.WebResourceResponse proxyOAuthRequest(android.webkit.WebResourceRequest req) {
+    OAuthResult fetchOAuth(String pathAndQuery, String method, String auth,
+                           String contentType, byte[] body) throws Exception {
+        if (!ZBoxUtil.isOAuthCliPath(pathAndQuery)) {
+            throw new IllegalArgumentException("OAuth path not allowed");
+        }
         HttpURLConnection c = null;
         try {
-            android.net.Uri src = req.getUrl();
-            String query = src.getQuery();
-            java.net.URL target = new java.net.URL("https://zcode.z.ai" + src.getPath()
-                    + (query == null ? "" : "?" + query));
-
-            c = (HttpURLConnection) target.openConnection();
-            c.setRequestMethod(req.getMethod());
+            c = (HttpURLConnection) new URL("https://zcode.z.ai" + pathAndQuery).openConnection();
+            c.setRequestMethod(method == null ? "GET" : method);
             c.setConnectTimeout(15000);
             c.setReadTimeout(20000);
             c.setInstanceFollowRedirects(false);
-
-            // 只透传身份与内容类型；Cookie 不转发（跨域无意义且可能污染）
-            String auth = req.getRequestHeaders().get("Authorization");
-            String ctype = req.getRequestHeaders().get("Content-Type");
-            if (auth != null) c.setRequestProperty("Authorization", auth);
-            if (ctype != null) c.setRequestProperty("Content-Type", ctype);
-            c.setRequestProperty("Origin", "https://zcode.z.ai");
-
-            boolean hasBody = !"GET".equalsIgnoreCase(req.getMethod())
-                    && !"HEAD".equalsIgnoreCase(req.getMethod());
-            if (hasBody) {
+            if (auth != null && !auth.isEmpty()) c.setRequestProperty("Authorization", auth);
+            if (contentType != null && !contentType.isEmpty()) c.setRequestProperty("Content-Type", contentType);
+            if (body != null && body.length > 0) {
                 c.setDoOutput(true);
-                // getHttpBody() 只存在于 WebResourceRequest 的实现类（android.webkit
-                // 的内部类型），公共接口没有该方法，故用反射取；
-                // 取不到时退化为空 body —— init 缺 body 会得到 invalid_flow，
-                // 至少比 404 更接近真实错误，便于定位。
-                java.io.InputStream bodyIn = null;
-                try {
-                    java.lang.reflect.Method m = req.getClass().getMethod("getHttpBody");
-                    m.setAccessible(true);
-                    Object o = m.invoke(req);
-                    if (o instanceof java.io.InputStream) bodyIn = (java.io.InputStream) o;
-                } catch (Exception ignored) {}
-                java.io.OutputStream out = c.getOutputStream();
-                int bodyLen = 0;
-                if (bodyIn != null) {
-                    byte[] buf = new byte[8192];
-                    int n;
-                    while ((n = bodyIn.read(buf)) > 0) { out.write(buf, 0, n); bodyLen += n; }
-                    bodyIn.close();
-                }
-                out.flush();
-                out.close();
-                // body 取不到会得到 3001 parameter error（云端收不到 provider 字段），
-                // 这条日志是判断「反射取 body 是否成功」的唯一依据。
-                log("OAuth 转发 body=" + bodyLen + " 字节" + (bodyLen == 0 ? "（⚠ 未取到，参数会缺）" : ""));
+                c.setFixedLengthStreamingMode(body.length);
+                try (OutputStream out = c.getOutputStream()) { out.write(body); }
             }
-
             int code = c.getResponseCode();
-            java.io.InputStream is = code >= 400 ? c.getErrorStream() : c.getInputStream();
-            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
-            if (is != null) {
+            InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            if (in != null) {
                 byte[] buf = new byte[8192];
                 int n;
-                while ((n = is.read(buf)) > 0) bo.write(buf, 0, n);
-                is.close();
+                while ((n = in.read(buf)) > 0) {
+                    if (out.size() + n > 1024 * 1024) throw new Exception("OAuth response too large");
+                    out.write(buf, 0, n);
+                }
+                in.close();
             }
-            String ct = c.getContentType();
-            java.util.Map<String, String> hdrs = new java.util.HashMap<>();
-            hdrs.put("Access-Control-Allow-Origin", "*");
-            hdrs.put("Access-Control-Allow-Headers", "*");
-            hdrs.put("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
-            hdrs.put("Cache-Control", "no-store");
-            log("OAuth 转发 " + req.getMethod() + " " + src.getPath() + " → " + code);
-            return new android.webkit.WebResourceResponse(
-                    ct == null ? "application/json" : ct, "UTF-8", code,
-                    code >= 400 ? "Proxy Error" : "OK", hdrs,
-                    new java.io.ByteArrayInputStream(bo.toByteArray()));
-        } catch (Exception e) {
-            Log.w(TAG, "OAuth 转发失败：" + e);
-            // 返回 null 会让页面再打本地 404；这里显式回 502 便于排查
-            java.util.Map<String, String> h = new java.util.HashMap<>();
-            h.put("Access-Control-Allow-Origin", "*");
-            return new android.webkit.WebResourceResponse("application/json", "UTF-8", 502,
-                    "Bad Gateway", h,
-                    new java.io.ByteArrayInputStream(
-                            ("{\"error\":\"zbox proxy: " + e + "\"}").getBytes()));
+            log("OAuth 转发 " + method + " " + pathAndQuery.split("\\?", 2)[0]
+                    + " body=" + (body == null ? 0 : body.length) + " → " + code);
+            return new OAuthResult(code, c.getContentType(), out.toByteArray());
         } finally {
             if (c != null) c.disconnect();
         }
+    }
+
+    /**
+     * 页面 fetch → Java 的窄桥。只用于官方 OAuth CLI 三个接口。
+     * 返回 JSON：status/contentType/body(base64)，JS 再构造 Response。
+     */
+    public final class OAuthBridge {
+        @android.webkit.JavascriptInterface
+        public String request(String pathAndQuery, String method, String headersJson, String body64) {
+            try {
+                String auth = null, contentType = null;
+                if (headersJson != null && !headersJson.isEmpty()) {
+                    org.json.JSONObject h = new org.json.JSONObject(headersJson);
+                    auth = h.optString("authorization", h.optString("Authorization", null));
+                    contentType = h.optString("content-type", h.optString("Content-Type", null));
+                }
+                byte[] body = body64 == null || body64.isEmpty() ? new byte[0]
+                        : android.util.Base64.decode(body64, android.util.Base64.NO_WRAP);
+                OAuthResult r = fetchOAuth(pathAndQuery, method, auth, contentType, body);
+                org.json.JSONObject out = new org.json.JSONObject();
+                out.put("status", r.status);
+                out.put("contentType", r.contentType == null ? "application/json" : r.contentType);
+                out.put("body", android.util.Base64.encodeToString(r.body, android.util.Base64.NO_WRAP));
+                return out.toString();
+            } catch (Exception e) {
+                try {
+                    org.json.JSONObject out = new org.json.JSONObject();
+                    out.put("status", 502);
+                    out.put("contentType", "application/json");
+                    byte[] b = new org.json.JSONObject().put("error", String.valueOf(e)).toString()
+                            .getBytes(StandardCharsets.UTF_8);
+                    out.put("body", android.util.Base64.encodeToString(b, android.util.Base64.NO_WRAP));
+                    return out.toString();
+                } catch (Exception nested) {
+                    return "{\"status\":502,\"contentType\":\"application/json\",\"body\":\"e30=\"}";
+                }
+            }
+        }
+    }
+
+    /**
+     * 在页面 fetch 层转发 OAuth，完整携带 init 的 POST body。
+     *
+     * 旧方案 shouldInterceptRequest 能拿到 URL 和头，却拿不到可靠 POST body：
+     * 真机表现为远程直连 200/code:0，而代理后 400/3001 parameter error。
+     * 现在由 JS 显式把 body(base64) 交给上面的 Java 桥，避免这层平台限制。
+     */
+    void installOAuthFetchBridge(WebView v) {
+        if (v == null) return;
+        final String js =
+                "(function(){if(window.__zboxOAuthFetch)return 'ALREADY';"
+                + "if(!window.ZBoxOAuth)return 'NO_BRIDGE';window.__zboxOAuthFetch=1;"
+                + "var original=window.fetch;"
+                + "window.fetch=function(input,init){try{"
+                + "var raw=typeof input==='string'?input:(input&&input.url)||String(input);"
+                + "var u=new URL(raw,location.href);"
+                + "if(u.origin===location.origin&&u.pathname.indexOf('/api/v1/oauth/cli/')===0){"
+                + "var method=(init&&init.method)||(input&&input.method)||'GET';"
+                + "var headers={};var hs=(init&&init.headers)||(input&&input.headers);"
+                + "if(hs)new Headers(hs).forEach(function(v,k){headers[k]=v});"
+                + "var text=(init&&typeof init.body==='string')?init.body:'';"
+                + "var bytes=new TextEncoder().encode(text),bin='';"
+                + "for(var i=0;i<bytes.length;i++)bin+=String.fromCharCode(bytes[i]);"
+                + "var encoded=bin?btoa(bin):'';"
+                + "var rawResult=window.ZBoxOAuth.request(u.pathname+u.search,method,JSON.stringify(headers),encoded);"
+                + "var result=JSON.parse(rawResult),outBin=atob(result.body||''),outBytes=new Uint8Array(outBin.length);"
+                + "for(var j=0;j<outBin.length;j++)outBytes[j]=outBin.charCodeAt(j);"
+                + "return Promise.resolve(new Response(outBytes,{status:result.status,"
+                + "headers:{'Content-Type':result.contentType||'application/json'}}));}"
+                + "}catch(e){return Promise.reject(e)}return original.apply(this,arguments)};"
+                + "return 'INSTALLED';})()";
+        v.evaluateJavascript(js, null);
     }
 
     /**
@@ -824,37 +859,10 @@ public class MainActivity extends Activity {
         // layer3 的 web bundle 里把它改写成 window.__zboxOAuthHandler 钩子。这里拦下回调 URL
         // → 暂存 → 重载本地 UI（当前页正要跳走，钩子会随导航销毁）→ 页面就绪后经钩子把原始
         // URL 交给前端 oauthService.handleCallback（走 WebSocket RPC 到 server 兑换 token）。
+        // 注册窄范围 OAuth JS 桥：只转发 /api/v1/oauth/cli/* 到固定云端，
+        // 避免 shouldInterceptRequest 拿不到 POST body 导致 init 参数丢失。
+        web.addJavascriptInterface(new OAuthBridge(), "ZBoxOAuth");
         web.setWebViewClient(new WebViewClient() {
-            /**
-             * OAuth 接口转发 —— 不改 layer3、不改运行中的 server。
-             *
-             * 问题：官方 web 前端（packages/web/src/auth/webRegionalOAuth.ts）用
-             * **相对路径**请求：
-             *   POST /api/v1/oauth/cli/init
-             *   GET  /api/v1/oauth/cli/poll/<flowId>
-             *   GET  /api/v1/oauth/cli/callback/<provider>?code=&state=
-             * 正常部署时页面由 zcode.z.ai 提供，相对路径即云端；我们的页面由
-             * 127.0.0.1:3030 提供，本地 server 没有这些路由 —— 实测全部 404，
-             * 于是点「浏览器授权登录」后走不进授权流程，登录永远完不成。
-             *
-             * 而前端直接跨域打 zcode.z.ai 会被 CORS 拦（Failed to fetch，已实测），
-             * 所以只能由壳侧转发：HttpURLConnection 走 http，没有 CORS 限制。
-             *
-             * getHttpBody() 需要 API 26+，本机 WebView 是 Chrome 130，满足。
-             */
-            @Override public android.webkit.WebResourceResponse shouldInterceptRequest(
-                    WebView v, android.webkit.WebResourceRequest req) {
-                try {
-                    String path = req.getUrl().getPath();
-                    if (path != null && path.startsWith("/api/v1/oauth/cli/")) {
-                        return proxyOAuthRequest(req);
-                    }
-                } catch (Exception e) {
-                    Log.w(TAG, "shouldInterceptRequest 失败：" + e);
-                }
-                return null;   // 其余请求照旧走本地 3030
-            }
-
             @Override public boolean shouldOverrideUrlLoading(WebView v, android.webkit.WebResourceRequest req) {
                 String u = req.getUrl().toString();
                 if (u.startsWith("zcode://oauth/callback")) {
@@ -885,6 +893,7 @@ public class MainActivity extends Activity {
                 if (url != null && (url.contains("zchat.z.ai") || url.contains("chat.z.ai"))) {
                     nudgeTakenFor = null;
                 }
+                installOAuthFetchBridge(v);
                 installOAuthJumpGuard(v);
                 // 独立兜底：不等 OAuth 回调（那个只在 zcode:// 回来后才触发）。
                 // 用户点「浏览器授权登录」后若前端没跳走，这里 3 秒后会接管导航。
