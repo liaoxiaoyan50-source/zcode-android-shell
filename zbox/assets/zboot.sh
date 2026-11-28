@@ -237,10 +237,74 @@ wait_zserver_port() {
   return 1
 }
 
+# 占用 3030 的 entry-http 进程是否属于**当前** rootfs。
+# 为什么需要：卸载/覆盖安装后，上一版 App 的 zserver 可能仍活着（它 nohup 到 init 收养，
+# 不随 Activity 结束），其 /proc/<pid>/root 指向
+#   /data/user/0/<旧uuid>==deleted==/files/rootfs
+# 该目录已随卸载消失，于是它的静态资源全 404（GET / → 404），
+# 但 /api/server-info 这类不读文件的接口仍返回 200 —— 看起来「服务正常」，界面却打不开。
+# 实测事故：用户卸载重装后界面 404，根因就是这个孤儿进程占着端口。
+#
+# 判据不能用 `readlink -f` 求真实路径再比对：实测在本环境（proc + fuser 组合）
+# readlink -f 会直接失败返回空，两边都空就会误判成「属于自己」，等于没校验。
+# 改用两条更稳的判据，任一成立即认为是自己的：
+#   1) /proc/<pid>/root 等于 $R（或 $R 的 /data/data→/data/user/0 等价形式）
+#   2) 该进程的 root 下确实能读到本 rootfs 的 zserver 入口（兜住路径别名）
+# 若 root 链接含 "==deleted=="，直接判为孤儿。
+zserver_owns_rootfs() {
+  for p in $(pgrep -f "entry-http" 2>/dev/null); do
+    link=$(readlink "/proc/$p/root" 2>/dev/null) || link=""
+    case "$link" in
+      *==deleted==*) continue ;;                 # 明确是卸载残留
+    esac
+    [ -n "$link" ] || continue                    # 读不到就当不是
+    # 直接相等，或仅差 /data/data 与 /data/user/0 这类软链形式
+    if [ "$link" = "$R" ]; then return 0; fi
+    if [ "$(printf '%s' "$link" | sed 's#/data/data/#/data/user/0/#')" = \
+         "$(printf '%s' "$R"   | sed 's#/data/data/#/data/user/0/#')" ]; then
+      return 0
+    fi
+    # 兜底：该进程 root 下能读到与本 rootfs 相同的入口文件，则视为同一套层
+    if [ -f "/proc/$p/root/opt/zserver/dist/entry-http.js" ] && \
+       [ -f "$R/opt/zserver/dist/entry-http.js" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# 杀掉不属于当前 rootfs 的孤儿 zserver（含它拉起的 agent 子进程）。
+kill_orphan_zserver() {
+  [ "$(pgrep -f 'entry-http' 2>/dev/null | wc -l)" -gt 0 ] || return 1
+  # 先确认它们确实都不是我们的
+  zserver_owns_rootfs && return 1
+  for p in $(pgrep -f "entry-http" 2>/dev/null); do
+    pkill -TERM -P "$p" 2>/dev/null
+    kill -TERM "$p" 2>/dev/null
+  done
+  sleep 2
+  for p in $(pgrep -f "entry-http" 2>/dev/null); do
+    pkill -KILL -P "$p" 2>/dev/null
+    kill -KILL "$p" 2>/dev/null
+  done
+  # 孤儿拉起的 agent 也可能还在（它们同样挂在已删目录上）
+  pkill -f 'zbox/runtime/zcode\.cjs' 2>/dev/null
+  return 0
+}
+
 ZSERVER_UP=0
 if command -v ss >/dev/null 2>&1 && ss -ltn 2>/dev/null | grep -q ':3030 '; then
-  ZSERVER_UP=1; echo ZSERVER_RUNNING
-elif [ -f $R/opt/zserver/bin/zserver.sh ]; then
+  if zserver_owns_rootfs; then
+    ZSERVER_UP=1; echo ZSERVER_RUNNING
+  elif kill_orphan_zserver; then
+    echo ZSERVER_ORPHAN_KILLED
+  else
+    # 端口被占、但找不到 entry-http 进程（别的程序占了 3030）：
+    # 不能盲目复用它，也不能瞎杀。报出来让用户知道端口冲突。
+    echo ZSERVER_PORT_FOREIGN
+  fi
+fi
+if [ "$ZSERVER_UP" = "0" ] && [ -f $R/opt/zserver/bin/zserver.sh ]; then
   if pgrep -f "entry-http" >/dev/null 2>&1; then
     # 进程活着但端口未绑 = 正在冷启动：等它就绪，而不是判失败
     wait_zserver_port && ZSERVER_UP=1 && echo ZSERVER_READY_AFTER_WAIT \
