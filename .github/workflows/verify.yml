@@ -55,7 +55,7 @@ jobs:
               Merge\ *|Revert\ *|fixup!\ *|squash!\ *) continue ;;
             esac
             if printf '%s' "$SUBJ" | grep -qE \
-              '^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|security|revert)(\([a-z0-9-]+\))?!?: .+'; then
+              '^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|security|revert)(\([a-z0-9,-]+\))?!?: .+'; then
               echo "  ✓ $(git log -1 --format='%h %s' "$sha")"
             else
               echo "::error::提交 ${sha:0:8} 信息不符合 Conventional Commits：$SUBJ"

@@ -28,7 +28,7 @@ BAD=0
 for sha in $(git rev-list -10 HEAD 2>/dev/null); do
   S=$(git log -1 --format=%s "$sha")
   case "$S" in Merge\ *|Revert\ *|fixup!\ *|squash!\ *) continue ;; esac
-  printf '%s' "$S" | grep -qE '^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|security|revert)(\([a-z0-9-]+\))?!?: .+' \
+  printf '%s' "$S" | grep -qE '^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|security|revert)(\([a-z0-9,-]+\))?!?: .+' \
     || { no "$(git log -1 --format='%h %s' "$sha")"; BAD=1; }
 done
 [ "$BAD" -eq 0 ] && ok "全部符合 Conventional Commits"

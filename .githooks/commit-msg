@@ -24,7 +24,7 @@ case "$SUBJECT" in
   Merge\ *|Revert\ *|fixup!\ *|squash!\ *|amend!\ *) exit 0 ;;
 esac
 
-TYPE_RE='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|security|revert)(\([a-z0-9-]+\))?!?: .+'
+TYPE_RE='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|security|revert)(\([a-z0-9,-]+\))?!?: .+'
 
 if ! printf '%s' "$SUBJECT" | grep -qE "$TYPE_RE"; then
   cat >&2 <<'EOF'
@@ -46,7 +46,7 @@ EOF
 fi
 
 # subject 首字母大写会破坏排序与可读性，但中文没有大小写问题，只对英文提示
-SUBJ_BODY=$(printf '%s' "$SUBJECT" | sed -E 's/^[a-z]+(\([a-z0-9-]+\))?!?: //')
+SUBJ_BODY=$(printf '%s' "$SUBJECT" | sed -E 's/^[a-z]+(\([a-z0-9,-]+\))?!?: //')
 if printf '%s' "$SUBJ_BODY" | grep -qE '^[A-Z][a-z]'; then
   echo "✗ subject 首字母不要大写：$SUBJECT" >&2
   exit 1
