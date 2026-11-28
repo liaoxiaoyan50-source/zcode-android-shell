@@ -88,17 +88,6 @@ public class RunTests {
         eq("null 版本按空串算", ZBoxUtil.cacheStamp(null, 100, 200), ZBoxUtil.cacheStamp("", 100, 200));
         eq("版本首尾空白被折叠", ZBoxUtil.cacheStamp(" v1 ", 100, 200), base);
 
-        System.out.println("== OAuth CLI 路径白名单 ==");
-        isTrue("允许 init", ZBoxUtil.isOAuthCliPath("/api/v1/oauth/cli/init"));
-        isTrue("允许 poll 与查询", ZBoxUtil.isOAuthCliPath("/api/v1/oauth/cli/poll/abc?x=1"));
-        isTrue("允许 callback", ZBoxUtil.isOAuthCliPath("/api/v1/oauth/cli/callback/zai_cn?code=a&state=b"));
-        isTrue("拒绝其他 API", !ZBoxUtil.isOAuthCliPath("/api/v1/users"));
-        isTrue("拒绝绝对 URL", !ZBoxUtil.isOAuthCliPath("https://evil.example/api/v1/oauth/cli/init"));
-        isTrue("拒绝路径里的 scheme", !ZBoxUtil.isOAuthCliPath("/api/v1/oauth/cli/https://evil.example"));
-        isTrue("拒绝反斜线", !ZBoxUtil.isOAuthCliPath("/api/v1/oauth/cli/\\init"));
-        isTrue("拒绝控制字符", !ZBoxUtil.isOAuthCliPath("/api/v1/oauth/cli/init\r\nX: y"));
-        isTrue("拒绝空值", !ZBoxUtil.isOAuthCliPath(null));
-
         System.out.println("\n结果: PASS=" + pass + " FAIL=" + fail);
         if (fail > 0) System.exit(1);
     }

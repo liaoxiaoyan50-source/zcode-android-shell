@@ -537,132 +537,6 @@ public class MainActivity extends Activity {
      * 判据用登录页特有的按钮文案（「浏览器授权登录」），命中才重载：
      * 不命中的情况（已经进了主界面）绝不能刷新，否则会把用户正在看的会话打断。
      */
-    /** OAuth 桥的上游响应。只承载 JSON/HTML 小响应，限制 1MB，避免异常膨胀。 */
-    static final class OAuthResult {
-        final int status;
-        final String contentType;
-        final byte[] body;
-        OAuthResult(int status, String contentType, byte[] body) {
-            this.status = status; this.contentType = contentType; this.body = body;
-        }
-    }
-
-    /**
-     * 同步请求固定上游 https://zcode.z.ai。
-     * JavascriptInterface 在 JavaBridge 线程执行，因此这里允许阻塞；
-     * 只透传 Authorization/Content-Type/Accept，不转发 Cookie 或 Host。
-     */
-    OAuthResult fetchOAuth(String pathAndQuery, String method, String auth,
-                           String contentType, byte[] body) throws Exception {
-        if (!ZBoxUtil.isOAuthCliPath(pathAndQuery)) {
-            throw new IllegalArgumentException("OAuth path not allowed");
-        }
-        HttpURLConnection c = null;
-        try {
-            c = (HttpURLConnection) new URL("https://zcode.z.ai" + pathAndQuery).openConnection();
-            c.setRequestMethod(method == null ? "GET" : method);
-            c.setConnectTimeout(15000);
-            c.setReadTimeout(20000);
-            c.setInstanceFollowRedirects(false);
-            if (auth != null && !auth.isEmpty()) c.setRequestProperty("Authorization", auth);
-            if (contentType != null && !contentType.isEmpty()) c.setRequestProperty("Content-Type", contentType);
-            if (body != null && body.length > 0) {
-                c.setDoOutput(true);
-                c.setFixedLengthStreamingMode(body.length);
-                try (OutputStream out = c.getOutputStream()) { out.write(body); }
-            }
-            int code = c.getResponseCode();
-            InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            if (in != null) {
-                byte[] buf = new byte[8192];
-                int n;
-                while ((n = in.read(buf)) > 0) {
-                    if (out.size() + n > 1024 * 1024) throw new Exception("OAuth response too large");
-                    out.write(buf, 0, n);
-                }
-                in.close();
-            }
-            log("OAuth 转发 " + method + " " + pathAndQuery.split("\\?", 2)[0]
-                    + " body=" + (body == null ? 0 : body.length) + " → " + code);
-            return new OAuthResult(code, c.getContentType(), out.toByteArray());
-        } finally {
-            if (c != null) c.disconnect();
-        }
-    }
-
-    /**
-     * 页面 fetch → Java 的窄桥。只用于官方 OAuth CLI 三个接口。
-     * 返回 JSON：status/contentType/body(base64)，JS 再构造 Response。
-     */
-    public final class OAuthBridge {
-        @android.webkit.JavascriptInterface
-        public String request(String pathAndQuery, String method, String headersJson, String body64) {
-            try {
-                String auth = null, contentType = null;
-                if (headersJson != null && !headersJson.isEmpty()) {
-                    org.json.JSONObject h = new org.json.JSONObject(headersJson);
-                    auth = h.optString("authorization", h.optString("Authorization", null));
-                    contentType = h.optString("content-type", h.optString("Content-Type", null));
-                }
-                byte[] body = body64 == null || body64.isEmpty() ? new byte[0]
-                        : android.util.Base64.decode(body64, android.util.Base64.NO_WRAP);
-                OAuthResult r = fetchOAuth(pathAndQuery, method, auth, contentType, body);
-                org.json.JSONObject out = new org.json.JSONObject();
-                out.put("status", r.status);
-                out.put("contentType", r.contentType == null ? "application/json" : r.contentType);
-                out.put("body", android.util.Base64.encodeToString(r.body, android.util.Base64.NO_WRAP));
-                return out.toString();
-            } catch (Exception e) {
-                try {
-                    org.json.JSONObject out = new org.json.JSONObject();
-                    out.put("status", 502);
-                    out.put("contentType", "application/json");
-                    byte[] b = new org.json.JSONObject().put("error", String.valueOf(e)).toString()
-                            .getBytes(StandardCharsets.UTF_8);
-                    out.put("body", android.util.Base64.encodeToString(b, android.util.Base64.NO_WRAP));
-                    return out.toString();
-                } catch (Exception nested) {
-                    return "{\"status\":502,\"contentType\":\"application/json\",\"body\":\"e30=\"}";
-                }
-            }
-        }
-    }
-
-    /**
-     * 在页面 fetch 层转发 OAuth，完整携带 init 的 POST body。
-     *
-     * 旧方案 shouldInterceptRequest 能拿到 URL 和头，却拿不到可靠 POST body：
-     * 真机表现为远程直连 200/code:0，而代理后 400/3001 parameter error。
-     * 现在由 JS 显式把 body(base64) 交给上面的 Java 桥，避免这层平台限制。
-     */
-    void installOAuthFetchBridge(WebView v) {
-        if (v == null) return;
-        final String js =
-                "(function(){if(window.__zboxOAuthFetch)return 'ALREADY';"
-                + "if(!window.ZBoxOAuth)return 'NO_BRIDGE';window.__zboxOAuthFetch=1;"
-                + "var original=window.fetch;"
-                + "window.fetch=function(input,init){try{"
-                + "var raw=typeof input==='string'?input:(input&&input.url)||String(input);"
-                + "var u=new URL(raw,location.href);"
-                + "if(u.origin===location.origin&&u.pathname.indexOf('/api/v1/oauth/cli/')===0){"
-                + "var method=(init&&init.method)||(input&&input.method)||'GET';"
-                + "var headers={};var hs=(init&&init.headers)||(input&&input.headers);"
-                + "if(hs)new Headers(hs).forEach(function(v,k){headers[k]=v});"
-                + "var text=(init&&typeof init.body==='string')?init.body:'';"
-                + "var bytes=new TextEncoder().encode(text),bin='';"
-                + "for(var i=0;i<bytes.length;i++)bin+=String.fromCharCode(bytes[i]);"
-                + "var encoded=bin?btoa(bin):'';"
-                + "var rawResult=window.ZBoxOAuth.request(u.pathname+u.search,method,JSON.stringify(headers),encoded);"
-                + "var result=JSON.parse(rawResult),outBin=atob(result.body||''),outBytes=new Uint8Array(outBin.length);"
-                + "for(var j=0;j<outBin.length;j++)outBytes[j]=outBin.charCodeAt(j);"
-                + "return Promise.resolve(new Response(outBytes,{status:result.status,"
-                + "headers:{'Content-Type':result.contentType||'application/json'}}));}"
-                + "}catch(e){return Promise.reject(e)}return original.apply(this,arguments)};"
-                + "return 'INSTALLED';})()";
-        v.evaluateJavascript(js, null);
-    }
-
     void verifyLoginSettled() {
         if (web == null) return;
         final String js =
@@ -757,6 +631,11 @@ public class MainActivity extends Activity {
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
+        // 官方 useOAuth.ts 的登录链路是 startOAuthWithPolling → platform.openExternal
+        // → window.open。WebView 默认 supportMultipleWindows=false，onCreateWindow
+        // 根本不会触发，界面因此永远停在「等待浏览器完成认证」。
+        // 必须打开此开关，下面已有的 onCreateWindow 才能把授权交给系统浏览器。
+        s.setSupportMultipleWindows(true);
         // 视口与缩放：这四个开关决定页面按 CSS 像素还是"桌面宽度"排版。
         // 默认 useWideViewPort=false 时，WebView 按约 980px 的虚拟宽度渲染再整体
         // 缩放——官方 UI 于是认为自己有 980px 可用，把侧面板与对话区并排摆开，
@@ -777,9 +656,6 @@ public class MainActivity extends Activity {
         // layer3 的 web bundle 里把它改写成 window.__zboxOAuthHandler 钩子。这里拦下回调 URL
         // → 暂存 → 重载本地 UI（当前页正要跳走，钩子会随导航销毁）→ 页面就绪后经钩子把原始
         // URL 交给前端 oauthService.handleCallback（走 WebSocket RPC 到 server 兑换 token）。
-        // 注册窄范围 OAuth JS 桥：只转发 /api/v1/oauth/cli/* 到固定云端，
-        // 避免 shouldInterceptRequest 拿不到 POST body 导致 init 参数丢失。
-        web.addJavascriptInterface(new OAuthBridge(), "ZBoxOAuth");
         web.setWebViewClient(new WebViewClient() {
             @Override public boolean shouldOverrideUrlLoading(WebView v, android.webkit.WebResourceRequest req) {
                 String u = req.getUrl().toString();
@@ -805,9 +681,7 @@ public class MainActivity extends Activity {
             }
             @Override public void onPageFinished(WebView v, String url) {
                 super.onPageFinished(v, url);
-                // 每次整页加载后重装 fetch 桥（注入脚本随导航销毁）。
-                // 不再安装跳转 guard：init 修复后由官方 location.assign 自己导航。
-                installOAuthFetchBridge(v);
+                // 登录由系统浏览器承接，onPageFinished 只负责交付回调。
                 deliverPendingOAuth();
                 // 页面就绪后再补一次：DeliveryPendingOAuth 的 8 次重试只覆盖 onPageFinished
                 // 之后约 3.2s，而 React 的 useEffect 在低端机上可能更晚才注册钩子。

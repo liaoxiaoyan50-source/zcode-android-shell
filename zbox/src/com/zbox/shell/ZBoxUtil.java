@@ -114,23 +114,4 @@ public final class ZBoxUtil {
         if (v == null) return def;
         try { return Integer.parseInt(v.trim()); } catch (NumberFormatException e) { return def; }
     }
-
-    /**
-     * OAuth JS 桥允许的路径白名单。
-     *
-     * JavascriptInterface 会暴露给当前 WebView 的页面，不能因此变成任意 URL
-     * 代理。这里只允许官方 webRegionalOAuth.ts 使用的 /api/v1/oauth/cli/*
-     * 相对路径；上游主机固定为 https://zcode.z.ai，path 里再出现 scheme、
-     * 反斜线或控制字符也拒绝，防止被拼成其他目标。
-     */
-    public static boolean isOAuthCliPath(String value) {
-        if (value == null || value.length() < 1 || value.length() > 4096) return false;
-        if (!value.startsWith("/api/v1/oauth/cli/")) return false;
-        if (value.contains("://") || value.contains("\\")) return false;
-        for (int i = 0; i < value.length(); i++) {
-            char ch = value.charAt(i);
-            if (ch < 0x20 || ch == 0x7f) return false;
-        }
-        return true;
-    }
 }
