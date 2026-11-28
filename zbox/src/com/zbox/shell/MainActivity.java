@@ -57,6 +57,8 @@ public class MainActivity extends Activity {
     int oauthRetries = 0;
     /** 登录后复查计数：见 verifyLoginSettled */
     int loginRecheck = 0;
+    /** 授权跳转兜底的轮询计数：见 scheduleOAuthNudge */
+    int oauthNudgeTicks = 0;
 
     /**
      * 接收 zcode:// OAuth 回调（配合 AndroidManifest 里的 intent-filter）。
@@ -537,6 +539,79 @@ public class MainActivity extends Activity {
      * 判据用登录页特有的按钮文案（「浏览器授权登录」），命中才重载：
      * 不命中的情况（已经进了主界面）绝不能刷新，否则会把用户正在看的会话打断。
      */
+    /**
+     * 装一个「授权跳转兜底」脚本。
+     *
+     * 背景（真机实测）：官方 v4.0.0 前端在 startLogin 里用
+     *   this.runtime.assign(authorizeUrl)   // = window.location.assign
+     * 发起同页跳转。但在本 WebView 环境下这一步**没有真正生效**：
+     * 界面停在「等待浏览器完成认证...」，并且出现了官方的兜底文案
+     * 「浏览器没打开？复制登录链接」—— 说明前端自己也判定跳转失败。
+     * 而同一时刻手动 location.href 到同一个授权地址是成功的
+     * （实测能正常打开 zchat.z.ai 的「授权应用」页），所以不是网络或拦截问题。
+     *
+     * 兜底做法：hook location.assign / window.open，把目标 URL 记在
+     * window.__zboxAuthUrl 上；若 2.5 秒后页面仍未离开，就由壳侧
+     * loadUrl 主动导航过去。这样无论是 assign 静默失败还是被策略拦下，
+     * 用户都能真正到达授权页。
+     *
+     * 只对「zchat.z.ai / chat.z.ai 的 oauth authorize」生效，避免误劫持其他外链。
+     */
+    void installOAuthJumpGuard(WebView v) {
+        if (v == null) return;
+        final String js =
+                "(function(){"
+                + "if(window.__zboxGuardInstalled)return 'ALREADY';"
+                + "window.__zboxGuardInstalled=true;"
+                + "var isAuth=function(u){u=String(u||'');"
+                + "return /(^|\\.)zchat\\.z\\.ai\\/.*authorize|(^|\\.)chat\\.z\\.ai\\/.*authorize|oauth\\/authorize/i.test(u);};"
+                + "var save=function(u){if(isAuth(u)){window.__zboxAuthUrl=String(u);}};"
+                + "try{var oa=window.location.assign.bind(window.location);"
+                + "window.location.assign=function(u){save(u);try{return oa(u);}catch(e){return undefined;}};}catch(e){}"
+                + "try{var orp=window.location.replace.bind(window.location);"
+                + "window.location.replace=function(u){save(u);try{return orp(u);}catch(e){return undefined;}};}catch(e){}"
+                + "try{var ow=window.open;window.open=function(u){save(u);var r=null;"
+                + "try{r=ow.apply(window,arguments);}catch(e){}"
+                + "if(!r){try{window.location.href=String(u);}catch(e){}}return r;};}catch(e){}"
+                + "return 'INSTALLED';})()";
+        v.evaluateJavascript(js, null);
+    }
+
+    /**
+     * 由 Java 侧轮询：如果前端已经把授权 URL 记下来了，但页面迟迟没走，
+     * 就主动导航过去。见 installOAuthJumpGuard。
+     */
+    void nudgeOAuthIfStuck() {
+        if (web == null) return;
+        final String js =
+                "(function(){var u=window.__zboxAuthUrl;"
+                + "if(!u)return 'NONE';"
+                + "if(location.href.indexOf('zchat.z.ai')>=0||location.href.indexOf('chat.z.ai')>=0)return 'ALREADY_THERE';"
+                + "return 'URL:'+u;})()";
+        web.evaluateJavascript(js, value -> {
+            if (value == null || value.contains("NONE") || value.contains("ALREADY_THERE")) return;
+            if (!value.contains("URL:")) return;
+            String raw = value.substring(value.indexOf("URL:") + 4).replace("\"", "").trim();
+            if (raw.isEmpty()) return;
+            log("⚠ 前端未自动跳转授权页，壳侧接管导航");
+            if (web != null) web.loadUrl(raw);
+        });
+    }
+
+    /**
+     * 周期检查「授权页该跳但没跳」。共 20 次 × 3 秒 ≈ 1 分钟，
+     * 覆盖用户从页面就绪到点登录按钮的常见间隔；超时后停止，不长期空转。
+     */
+    void scheduleOAuthNudge() {
+        if (web == null) return;
+        if (oauthNudgeTicks >= 20) return;
+        oauthNudgeTicks++;
+        ui.postDelayed(() -> {
+            nudgeOAuthIfStuck();
+            scheduleOAuthNudge();
+        }, 3000);
+    }
+
     void verifyLoginSettled() {
         if (web == null) return;
         final String js =
@@ -546,6 +621,9 @@ public class MainActivity extends Activity {
         web.evaluateJavascript(js, value -> {
             if (value == null) return;
             if (value.contains("STILL_LOGIN")) {
+                // 先看是不是「授权页没跳过去」：前端停在等待态但已拿到授权链接。
+                // 这是真机实测到的主故障，比「登录没生效」更早发生，优先处理。
+                nudgeOAuthIfStuck();
                 // 再等一轮：可能是 RPC 还没回来，重载太早会中断正在进行的兑换
                 loginRecheck++;
                 if (loginRecheck <= 1) {
@@ -658,6 +736,15 @@ public class MainActivity extends Activity {
             }
             @Override public void onPageFinished(WebView v, String url) {
                 super.onPageFinished(v, url);
+                // 每帧都装一次：有些导航是整页 reload，注入的脚本会丢。
+                // 目的见 installOAuthJumpGuard 的注释。
+                installOAuthJumpGuard(v);
+                // 独立兜底：不等 OAuth 回调（那个只在 zcode:// 回来后才触发）。
+                // 用户点「浏览器授权登录」后若前端没跳走，这里 3 秒后会接管导航。
+                // 周期性检查而不是一次性：用户可能在页面就绪很久之后才点登录按钮。
+                // 用计数器限制总次数，避免页面长期停留时空转。
+                oauthNudgeTicks = 0;
+                scheduleOAuthNudge();
                 deliverPendingOAuth();
                 // 页面就绪后再补一次：DeliveryPendingOAuth 的 8 次重试只覆盖 onPageFinished
                 // 之后约 3.2s，而 React 的 useEffect 在低端机上可能更晚才注册钩子。
