@@ -2,7 +2,7 @@
 # ZBox 分发包构建 —— 产出一个可直接安装到其他 root 手机的完整包
 #
 # 背景：APK 里只含 layer1（Ubuntu rootfs）+ 引导脚本；
-# layer2（node+zcode+bridge，90MB）和 layer3（官方 server+web，61MB）
+# layer2（node+zcode，90MB）和 layer3（官方 server+web，61MB）
 # 是**外置**的，由 zboot.sh 从 /storage/emulated/0/Zcode/ 读取。
 # 只发 APK 到新手机，启动会直接 L2_NOT_FOUND 失败。
 #
@@ -42,6 +42,25 @@ n=$(tar -xzOf "$ROOT/layer3.tar.gz" opt/zserver/web/assets/index-BgCLvYYY.js 2>/
 chk "layer3 含侧边栏补丁" 1 "${n:-0}"
 n=$(tar -xzOf "$ROOT/layer3.tar.gz" opt/zserver/bin/zserver.sh 2>/dev/null | grep -c 'ZCODE_APP_VERSION' || true)
 chk "layer3 含 APP_VERSION" 1 "${n:-0}"
+# 反向判据：bridge 与自带前端已移除，包里绝不能再出现
+# 注意两个坑：
+#   1) 不能用 chk —— 它的判据是「≥期望次数」，期望 0 时永远成立；
+#   2) 必须先确认「能列出内容」再判 0 —— 文件损坏/路径写错时 unzip 与 tar
+#      都只是没输出，grep -c 照样得 0，反向断言会假绿。
+LIST=$(unzip -l "$ROOT/zbox/.build/zbox-debug-built.apk" 2>/dev/null | wc -l)
+if [ "${LIST:-0}" -lt 5 ]; then echo "  ✗ 读不出 APK 清单（假绿风险）"; FAIL=1
+else
+  n=$(unzip -l "$ROOT/zbox/.build/zbox-debug-built.apk" 2>/dev/null | grep -c 'www/index.html' || true)
+  if [ "${n:-0}" != "0" ]; then echo "  ✗ APK 里仍有 assets/www/index.html（已废弃）"; FAIL=1
+  else echo "  ✓ APK 不含已删除的兜底前端"; fi
+fi
+LIST=$(tar -tzf "$ROOT/layer2.tar.gz" 2>/dev/null | wc -l)
+if [ "${LIST:-0}" -lt 5 ]; then echo "  ✗ 读不出 layer2 清单（假绿风险）"; FAIL=1
+else
+  n=$(tar -tzf "$ROOT/layer2.tar.gz" 2>/dev/null | grep -c 'opt/zbox/bin/bridge' || true)
+  if [ "${n:-0}" != "0" ]; then echo "  ✗ layer2 里仍有 bridge（已废弃）"; FAIL=1
+  else echo "  ✓ layer2 不含 bridge"; fi
+fi
 [ "$FAIL" = "0" ] || { echo "自检失败，中止"; exit 1; }
 
 echo "=== 2. 准备版本戳 ==="
@@ -106,7 +125,7 @@ server 就绪 ✓ 打开官方 UI
 | 文件 | 大小 | 作用 |
 |---|---|---|
 | zbox-debug.apk | ~120MB | 应用本体（内含 layer1 Ubuntu rootfs） |
-| layer2.tar.gz | ~90MB | node + zcode CLI + bridge |
+| layer2.tar.gz | ~90MB | node + zcode CLI（bridge 已移除） |
 | layer3.tar.gz | ~61MB | 官方 server + Web UI（已打本机模式补丁） |
 | layer2.ver / layer3.ver | 15B | 版本戳，与已装版本不一致会自动重装 |
 DOC

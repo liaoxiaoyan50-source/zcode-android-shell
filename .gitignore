@@ -1,5 +1,5 @@
 # ---------- 大体积产物（不入库，重新构建即可再生）----------
-# 分层打包产物：layer1=Ubuntu rootfs，layer2=node+zcode+bridge，layer3=官方 server+web
+# 分层打包产物：layer1=Ubuntu rootfs，layer2=node+zcode，layer3=官方 server+web
 layer1.tar.gz
 layer2.tar.gz
 layer3.tar.gz

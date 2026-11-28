@@ -66,7 +66,7 @@ export ZCODE_DATA_BASE_DIR=/root/.zcode
 export ZCODE_STORAGE_DIR=/root/.zcode/storage
 export ZCODE_LOG_DIR=/root/.zcode/log
 # 凭据是 enc:v2:env: 加密格式，缺这一行 agent 无法解密凭据 → provider registry
-# 为空 → 所有 turn 以 prompt_failed 结束（zbox-bridge.sh 头注释同样警告过）
+# 为空 → 所有 turn 以 prompt_failed 结束（缺失时 server 启动即报 CREDENTIAL_*）
 export ZCODE_CREDENTIAL_SECRET_FILE=/root/.zcode/.zcode/v2/credential-secret
 export HOME=/root
 export LANG=C.UTF-8
