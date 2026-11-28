@@ -584,14 +584,18 @@ public class MainActivity extends Activity {
                     if (o instanceof java.io.InputStream) bodyIn = (java.io.InputStream) o;
                 } catch (Exception ignored) {}
                 java.io.OutputStream out = c.getOutputStream();
+                int bodyLen = 0;
                 if (bodyIn != null) {
                     byte[] buf = new byte[8192];
                     int n;
-                    while ((n = bodyIn.read(buf)) > 0) out.write(buf, 0, n);
+                    while ((n = bodyIn.read(buf)) > 0) { out.write(buf, 0, n); bodyLen += n; }
                     bodyIn.close();
                 }
                 out.flush();
                 out.close();
+                // body 取不到会得到 3001 parameter error（云端收不到 provider 字段），
+                // 这条日志是判断「反射取 body 是否成功」的唯一依据。
+                log("OAuth 转发 body=" + bodyLen + " 字节" + (bodyLen == 0 ? "（⚠ 未取到，参数会缺）" : ""));
             }
 
             int code = c.getResponseCode();
