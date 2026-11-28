@@ -341,15 +341,24 @@ mount_workspace_in_server_ns() {
   SPID=$(pgrep -f "entry-http" 2>/dev/null | head -1)
   [ -n "$SPID" ] || { echo WS_NS_NO_SERVER; return 1; }
   command -v nsenter >/dev/null 2>&1 || { echo WS_NS_NO_NSENTER; return 1; }
-  # 判据必须用 /proc/self/mountinfo 的「挂载点」字段（第 5 列），而不是
-  # /proc/mounts 的第 1 列 —— 后者对 bind mount 显示的是源设备（如
-  # /dev/block/dm-68），跟 workspace 目录本身所在的 f2fs 根分区无法区分，
-  # 会把「没挂」误判成「已挂」。mountinfo 里有独立的 mount point 字段，
-  # 且 bind 后内核会给出真正的挂载点条目。
-  if nsenter -t "$SPID" -m -- sh -c "grep -q ' $R/workspace ' /proc/self/mountinfo" 2>/dev/null; then
-    echo WS_NS_ALREADY; return 0
-  fi
-  # 先清掉可能存在的错误挂载（空 f2fs / 旧 bind）
+  # 「已挂好」必须同时满足两条，缺一不可：
+  #   a) 挂载源是 /data/media/0（或 sdcard / pass_through）—— 只看挂载点存在会踩坑：
+  #      实测 /workspace 曾被 f2fs 空分区(/dev/block/dm-68)占着，挂载点条目存在、
+  #      源却完全不对，旧判据据此打 WS_NS_ALREADY 就跳过了补挂，
+  #      结果 UI「选择项目」一个文件夹都列不出来（/data/media/0 明明有 39 项）。
+  #   b) 目录里真的能读到内容 —— 兜住「挂了但挂错/挂空」的所有变体。
+  src=$(nsenter -t "$SPID" -m -- sh -c "grep ' $R/workspace ' /proc/self/mountinfo 2>/dev/null | head -1 | awk '{print \$10}'" 2>/dev/null)
+  case "$src" in
+    /data/media/0|/storage/emulated/0|/mnt/pass_through/0/emulated/0)
+      if [ -n "$(nsenter -t "$SPID" -m -- sh -c "ls -A $R/workspace 2>/dev/null | head -1" 2>/dev/null)" ]; then
+        echo WS_NS_ALREADY; return 0
+      fi
+      echo WS_NS_MOUNTED_BUT_EMPTY
+      ;;
+    "") : ;;                       # 没有任何挂载条目：正常去挂
+    *) echo WS_NS_BAD_SOURCE "$src" ;;   # 被别的东西占着（如 f2fs 分区）
+  esac
+  # 先清掉错误挂载（空 f2fs / 旧 bind）。umount 可能因 busy 失败，用 -l 惰性卸载兜底。
   nsenter -t "$SPID" -m -- umount "$R/workspace" 2>/dev/null \
     || nsenter -t "$SPID" -m -- umount -l "$R/workspace" 2>/dev/null || true
   if nsenter -t "$SPID" -m -- mount -o bind /data/media/0 "$R/workspace" 2>>$F/ws-mount.err; then
