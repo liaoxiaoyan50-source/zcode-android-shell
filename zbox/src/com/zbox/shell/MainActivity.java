@@ -543,6 +543,35 @@ public class MainActivity extends Activity {
             @Override public void onPageFinished(WebView v, String url) {
                 super.onPageFinished(v, url);
                 deliverPendingOAuth();
+                // 页面就绪后再补一次：DeliveryPendingOAuth 的 8 次重试只覆盖 onPageFinished
+                // 之后约 3.2s，而 React 的 useEffect 在低端机上可能更晚才注册钩子。
+                // 这里兜一个更长的窗口，避免「回调丢了但界面看起来正常」。
+                if (pendingOAuthCallback != null) {
+                    ui.postDelayed(MainActivity.this::deliverPendingOAuth, 3000);
+                }
+            }
+            // 页面加载失败原先完全静默（既没有错误页也没有日志），
+            // 404/ERR_CONNECTION_REFUSED 这类问题只能靠猜。这里落日志，
+            // 并按主文档失败上报到状态栏，避免用户对着白屏无从下手。
+            @Override public void onReceivedError(WebView v, android.webkit.WebResourceRequest req,
+                                                  android.webkit.WebResourceError err) {
+                boolean main = req != null && req.isForMainFrame();
+                Log.e("ZBoxWeb", "onReceivedError main=" + main
+                        + " code=" + (err == null ? "?" : err.getErrorCode())
+                        + " desc=" + (err == null ? "?" : err.getDescription())
+                        + " url=" + (req == null ? "?" : req.getUrl()));
+                if (main) log("⚠ 页面加载失败（" + (err == null ? "?" : err.getDescription()) + "）");
+            }
+            @Override public void onReceivedHttpError(WebView v, android.webkit.WebResourceRequest req,
+                                                      android.webkit.WebResourceResponse r) {
+                boolean main = req != null && req.isForMainFrame();
+                Log.e("ZBoxWeb", "onReceivedHttpError main=" + main
+                        + " status=" + (r == null ? "?" : r.getStatusCode())
+                        + " url=" + (req == null ? "?" : req.getUrl()));
+                // 主文档 404 正是「孤儿 zserver 占着端口」那次的症状，必须显式报出来
+                if (main && r != null && r.getStatusCode() >= 400) {
+                    log("⚠ 页面返回 " + r.getStatusCode() + "（服务在跑但资源缺失，可能复用了旧进程）");
+                }
             }
         });
         // JS 控制台消息转发到 logcat（tag=ZBoxConsole）：官方 UI 的客户端侧报错
