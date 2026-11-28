@@ -43,6 +43,8 @@ public class MainActivity extends Activity {
     static final long SU_TIMEOUT_MS = 300_000L;
     /** WebView 缓存失效判据的持久化键（见 applyCachePolicy） */
     static final String KEY_CACHE_STAMP = "cache_stamp";
+    /** WebView 文件选择器请求码 */
+    static final int FILE_CHOOSER_REQUEST_CODE = 1001;
 
     File filesDir, rootfsDir;
     FrameLayout root;
@@ -57,6 +59,8 @@ public class MainActivity extends Activity {
     int oauthRetries = 0;
     /** 登录后复查计数：见 verifyLoginSettled */
     int loginRecheck = 0;
+    /** 等待系统文件选择结果的 WebView 回调 */
+    android.webkit.ValueCallback<android.net.Uri[]> fileChooserCallback;
 
     /**
      * 接收 zcode:// OAuth 回调（配合 AndroidManifest 里的 intent-filter）。
@@ -83,6 +87,30 @@ public class MainActivity extends Activity {
         super.onNewIntent(intent);
         setIntent(intent);
         handleIntent(intent);
+    }
+
+    /** 把系统文件选择结果交回 WebView；用户取消时 parseResult 会返回 null。 */
+    @Override protected void onActivityResult(int requestCode, int resultCode,
+                                               android.content.Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != FILE_CHOOSER_REQUEST_CODE) return;
+        android.webkit.ValueCallback<android.net.Uri[]> callback = fileChooserCallback;
+        fileChooserCallback = null;
+        if (callback == null) return;
+        android.net.Uri[] result = null;
+        try {
+            result = android.webkit.WebChromeClient.FileChooserParams.parseResult(resultCode, data);
+        } catch (Exception e) {
+            Log.w(TAG, "解析文件选择结果失败：" + e);
+        }
+        callback.onReceiveValue(result);
+    }
+
+    /** 取消待处理的文件选择，确保 WebView 不一直持有回调。 */
+    void cancelFileChooser() {
+        android.webkit.ValueCallback<android.net.Uri[]> callback = fileChooserCallback;
+        fileChooserCallback = null;
+        if (callback != null) callback.onReceiveValue(null);
     }
 
     /** 从 intent 里取 zcode:// 回调并交给 WebView 那套交付逻辑。 */
@@ -717,6 +745,46 @@ public class MainActivity extends Activity {
         // JS 控制台消息转发到 logcat（tag=ZBoxConsole）：官方 UI 的客户端侧报错
         // （如归档点击未产生服务器请求时的异常）只有这里能看到
         web.setWebChromeClient(new android.webkit.WebChromeClient() {
+            /** 打开系统文件选择器，并把结果通过 onActivityResult 回传给页面。 */
+            @Override public boolean onShowFileChooser(
+                    WebView view, android.webkit.ValueCallback<android.net.Uri[]> callback,
+                    FileChooserParams fileChooserParams) {
+                // WebView 同时只保留一个请求；旧请求必须先取消，否则页面会一直等待。
+                cancelFileChooser();
+                try {
+                    android.content.Intent intent = fileChooserParams.createIntent();
+                    if (fileChooserParams.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE) {
+                        intent.putExtra(android.content.Intent.EXTRA_ALLOW_MULTIPLE, true);
+                    }
+                    // createIntent 通常已保留 accept；这里只兜住空 accept（包括常见的 [""]）。
+                    String[] acceptTypes = fileChooserParams.getAcceptTypes();
+                    boolean hasAcceptType = false;
+                    if (acceptTypes != null) {
+                        for (String type : acceptTypes) {
+                            if (type != null && !type.trim().isEmpty()) {
+                                hasAcceptType = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!hasAcceptType) {
+                        intent.setType("*/*");
+                        intent.removeExtra(android.content.Intent.EXTRA_MIME_TYPES);
+                    }
+                    fileChooserCallback = callback;
+                    if (intent.resolveActivity(getPackageManager()) == null) {
+                        cancelFileChooser();
+                        return false;
+                    }
+                    startActivityForResult(intent, FILE_CHOOSER_REQUEST_CODE);
+                    return true;
+                } catch (Exception e) {
+                    Log.w(TAG, "无法打开系统文件选择器：" + e);
+                    cancelFileChooser();
+                    return false;
+                }
+            }
+
             /**
              * 拦截 window.open，改用系统浏览器打开。
              *
@@ -925,6 +993,7 @@ public class MainActivity extends Activity {
      *  实测要几百毫秒，退到桌面时就是一次可见的卡顿（严重时 ANR）。
      *  这里丢到后台线程，不等结果、也不往已销毁的 UI 写日志。 */
     @Override protected void onDestroy() {
+        cancelFileChooser();
         try {
             if (rootfsDir.exists()) {
                 Thread t = new Thread(() -> {
