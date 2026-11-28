@@ -542,6 +542,93 @@ public class MainActivity extends Activity {
      * 不命中的情况（已经进了主界面）绝不能刷新，否则会把用户正在看的会话打断。
      */
     /**
+     * 把 /api/v1/oauth/cli/* 转发到 https://zcode.z.ai，原样回传状态码与响应体。
+     *
+     * shouldInterceptRequest 在 WebView 的 IO 线程被调用，允许同步阻塞，
+     * 所以这里直接做阻塞式 HTTP（不走线程池），避免返回 null 导致页面再打本地 404。
+     */
+    private android.webkit.WebResourceResponse proxyOAuthRequest(android.webkit.WebResourceRequest req) {
+        HttpURLConnection c = null;
+        try {
+            android.net.Uri src = req.getUrl();
+            String query = src.getQuery();
+            java.net.URL target = new java.net.URL("https://zcode.z.ai" + src.getPath()
+                    + (query == null ? "" : "?" + query));
+
+            c = (HttpURLConnection) target.openConnection();
+            c.setRequestMethod(req.getMethod());
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(20000);
+            c.setInstanceFollowRedirects(false);
+
+            // 只透传身份与内容类型；Cookie 不转发（跨域无意义且可能污染）
+            String auth = req.getRequestHeaders().get("Authorization");
+            String ctype = req.getRequestHeaders().get("Content-Type");
+            if (auth != null) c.setRequestProperty("Authorization", auth);
+            if (ctype != null) c.setRequestProperty("Content-Type", ctype);
+            c.setRequestProperty("Origin", "https://zcode.z.ai");
+
+            boolean hasBody = !"GET".equalsIgnoreCase(req.getMethod())
+                    && !"HEAD".equalsIgnoreCase(req.getMethod());
+            if (hasBody) {
+                c.setDoOutput(true);
+                // getHttpBody() 只存在于 WebResourceRequest 的实现类（android.webkit
+                // 的内部类型），公共接口没有该方法，故用反射取；
+                // 取不到时退化为空 body —— init 缺 body 会得到 invalid_flow，
+                // 至少比 404 更接近真实错误，便于定位。
+                java.io.InputStream bodyIn = null;
+                try {
+                    java.lang.reflect.Method m = req.getClass().getMethod("getHttpBody");
+                    m.setAccessible(true);
+                    Object o = m.invoke(req);
+                    if (o instanceof java.io.InputStream) bodyIn = (java.io.InputStream) o;
+                } catch (Exception ignored) {}
+                java.io.OutputStream out = c.getOutputStream();
+                if (bodyIn != null) {
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = bodyIn.read(buf)) > 0) out.write(buf, 0, n);
+                    bodyIn.close();
+                }
+                out.flush();
+                out.close();
+            }
+
+            int code = c.getResponseCode();
+            java.io.InputStream is = code >= 400 ? c.getErrorStream() : c.getInputStream();
+            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+            if (is != null) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = is.read(buf)) > 0) bo.write(buf, 0, n);
+                is.close();
+            }
+            String ct = c.getContentType();
+            java.util.Map<String, String> hdrs = new java.util.HashMap<>();
+            hdrs.put("Access-Control-Allow-Origin", "*");
+            hdrs.put("Access-Control-Allow-Headers", "*");
+            hdrs.put("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+            hdrs.put("Cache-Control", "no-store");
+            log("OAuth 转发 " + req.getMethod() + " " + src.getPath() + " → " + code);
+            return new android.webkit.WebResourceResponse(
+                    ct == null ? "application/json" : ct, "UTF-8", code,
+                    code >= 400 ? "Proxy Error" : "OK", hdrs,
+                    new java.io.ByteArrayInputStream(bo.toByteArray()));
+        } catch (Exception e) {
+            Log.w(TAG, "OAuth 转发失败：" + e);
+            // 返回 null 会让页面再打本地 404；这里显式回 502 便于排查
+            java.util.Map<String, String> h = new java.util.HashMap<>();
+            h.put("Access-Control-Allow-Origin", "*");
+            return new android.webkit.WebResourceResponse("application/json", "UTF-8", 502,
+                    "Bad Gateway", h,
+                    new java.io.ByteArrayInputStream(
+                            ("{\"error\":\"zbox proxy: " + e + "\"}").getBytes()));
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    /**
      * 装一个「授权跳转兜底」脚本。
      *
      * 背景（真机实测）：官方 v4.0.0 前端在 startLogin 里用
@@ -734,6 +821,36 @@ public class MainActivity extends Activity {
         // → 暂存 → 重载本地 UI（当前页正要跳走，钩子会随导航销毁）→ 页面就绪后经钩子把原始
         // URL 交给前端 oauthService.handleCallback（走 WebSocket RPC 到 server 兑换 token）。
         web.setWebViewClient(new WebViewClient() {
+            /**
+             * OAuth 接口转发 —— 不改 layer3、不改运行中的 server。
+             *
+             * 问题：官方 web 前端（packages/web/src/auth/webRegionalOAuth.ts）用
+             * **相对路径**请求：
+             *   POST /api/v1/oauth/cli/init
+             *   GET  /api/v1/oauth/cli/poll/<flowId>
+             *   GET  /api/v1/oauth/cli/callback/<provider>?code=&state=
+             * 正常部署时页面由 zcode.z.ai 提供，相对路径即云端；我们的页面由
+             * 127.0.0.1:3030 提供，本地 server 没有这些路由 —— 实测全部 404，
+             * 于是点「浏览器授权登录」后走不进授权流程，登录永远完不成。
+             *
+             * 而前端直接跨域打 zcode.z.ai 会被 CORS 拦（Failed to fetch，已实测），
+             * 所以只能由壳侧转发：HttpURLConnection 走 http，没有 CORS 限制。
+             *
+             * getHttpBody() 需要 API 26+，本机 WebView 是 Chrome 130，满足。
+             */
+            @Override public android.webkit.WebResourceResponse shouldInterceptRequest(
+                    WebView v, android.webkit.WebResourceRequest req) {
+                try {
+                    String path = req.getUrl().getPath();
+                    if (path != null && path.startsWith("/api/v1/oauth/cli/")) {
+                        return proxyOAuthRequest(req);
+                    }
+                } catch (Exception e) {
+                    Log.w(TAG, "shouldInterceptRequest 失败：" + e);
+                }
+                return null;   // 其余请求照旧走本地 3030
+            }
+
             @Override public boolean shouldOverrideUrlLoading(WebView v, android.webkit.WebResourceRequest req) {
                 String u = req.getUrl().toString();
                 if (u.startsWith("zcode://oauth/callback")) {
