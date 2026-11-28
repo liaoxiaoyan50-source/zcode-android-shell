@@ -118,8 +118,12 @@ jobs:
       - name: Fetch layer2 + layer3 (runtime layers from Release)
         run: |
           set -e
-          fetch() {  # fetch <asset名> <输出路径> <期望最小字节>
-            NAME=$1; OUT=$2; MIN=$3
+          # fetch <asset名> <输出路径> <期望最小字节> [tar]
+          # 第 4 个参数为 tar 时才做 gzip/tar 校验 —— 版本戳是纯文本，
+          # 对它跑 `tar -tzf` 会报 "not in gzip format" 直接失败
+          # （首次接 CI 时就踩了：layer2/layer3 都下好了，却卡在 layer2.ver 上）。
+          fetch() {
+            NAME=$1; OUT=$2; MIN=$3; KIND=${4:-}
             if [ -f "$OUT" ]; then echo "已存在 $OUT，跳过"; return 0; fi
             ID=$(gh api "repos/${{ github.repository }}/releases/tags/${{ env.LAYER_TAG }}" \
               --jq ".assets[] | select(.name == \"$NAME\") | .id" 2>/dev/null || true)
@@ -134,13 +138,26 @@ jobs:
             SZ=$(wc -c < "$OUT")
             ls -lh "$OUT"
             [ "$SZ" -ge "$MIN" ] || { echo "::error::$NAME 只有 $SZ 字节，小于下限 $MIN"; return 1; }
-            tar -tzf "$OUT" > /dev/null
-            echo "  tar 完整性 OK，条目数 $(tar -tzf "$OUT" | wc -l)"
+            if [ "$KIND" = "tar" ]; then
+              tar -tzf "$OUT" > /dev/null
+              echo "  tar 完整性 OK，条目数 $(tar -tzf "$OUT" | wc -l)"
+            else
+              # 版本戳必须是纯数字时间戳：内容脏了会让「是否重装层」判断失准
+              VAL=$(tr -d '[:space:]' < "$OUT")
+              printf '%s' "$VAL" | grep -qE '^[0-9]{10,20}$' \
+                || { echo "::error::$NAME 内容不是时间戳（得到 '$VAL'）"; return 1; }
+              echo "  版本戳 OK：$VAL"
+            fi
           }
-          fetch layer2.tar.gz zbox/assets/layer2.tar.gz 80000000
-          fetch layer3.tar.gz zbox/assets/layer3.tar.gz 20000000
+          fetch layer2.tar.gz zbox/assets/layer2.tar.gz 80000000 tar
+          fetch layer3.tar.gz zbox/assets/layer3.tar.gz 20000000 tar
           fetch layer2.ver   zbox/assets/layer2.ver   1
           fetch layer3.ver   zbox/assets/layer3.ver   1
+          echo "--- 两层版本戳必须一致（同批发布）---"
+          V2=$(tr -d '[:space:]' < zbox/assets/layer2.ver)
+          V3=$(tr -d '[:space:]' < zbox/assets/layer3.ver)
+          [ "$V2" = "$V3" ] || { echo "::error::layer2.ver($V2) 与 layer3.ver($V3) 不一致"; exit 1; }
+          echo "  同戳 $V2"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
