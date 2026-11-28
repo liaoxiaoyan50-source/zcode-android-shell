@@ -701,36 +701,37 @@ public class MainActivity extends Activity {
              *   （或由本 Activity 的 intent-filter 接住，见 AndroidManifest）。
              * 内部 127.0.0.1 的导航仍然留在 WebView 内。
              */
+            /**
+             * 官方 v4.0.0 的 web 登录是**同页跳转**，不是弹窗。
+             *
+             * 依据（官方源码 packages/web/src/auth/webAuthService.ts）：
+             *   // Bug 原因：3.18 用 window.open 打开授权新标签、原页内存轮询。
+             *   // App 内置浏览器里弹窗为 null、替换当前页或原页后台暂停，登录失败。
+             *   // 改为同页跳转：flow 记入同源 pending，回调页继续完成。
+             *   this.runtime.assign(authorizeUrl.toString());   // = window.location.assign
+             *
+             * 也就是说：点「浏览器授权登录」后，页面会在**当前 WebView 内**跳到
+             * chat.z.ai 授权，授权完再重定向回 https://zcode.z.ai/remote/v4
+             * （webRemoteCallbackUrl），由前端 WebCallbackPage.handleCallback 收尾。
+             * 全程用 HTTP 重定向，不依赖 zcode:// scheme，也不需要系统浏览器。
+             *
+             * 因此这里**不接管** window.open：一旦接管就会把官方流程打断
+             * （临时 WebView 只截一次 URL，页面拿不到授权结果）。
+             * 保留默认行为即可；只有极少数仍用弹窗的旧路径才会走到下面的兜底。
+             */
             @Override public boolean onCreateWindow(WebView view, boolean isDialog,
                                                     boolean isUserGesture, android.os.Message resultMsg) {
-                // 拿不到 WebView 的创建消息时不接管，返回 false 让默认行为继续
+                // 让 WebView 按默认方式处理（官方同页跳转不经过这里，兜底交给系统浏览器）
                 if (resultMsg == null) return false;
                 try {
                     WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
-                    // 用一个临时 WebView 承载 window.open 的目标 URL，截到就交给系统浏览器。
-                    // webkit 的约定：onCreateWindow 本身拿不到 URL，必须给它一个 WebView，
-                    // 由它发起导航后我们才能从回调里读到地址。
-                    //
-                    // 实测要点：
-                    //  1) proxy 必须真的走一次导航，shouldOverrideUrlLoading 才会回调；
-                    //     但部分 WebView 版本对「不在视图树里的 WebView」会跳过加载，
-                    //     所以再加 onPageStarted 兜底，两条路都截一次（用 once 防重复）。
-                    //  2) 截到后立刻 destroy proxy，否则临时 WebView 会一直占内存。
                     final WebView proxy = new WebView(MainActivity.this);
-                    final boolean[] handled = {false};
                     final java.util.concurrent.atomic.AtomicBoolean once =
                             new java.util.concurrent.atomic.AtomicBoolean(false);
                     proxy.setWebViewClient(new WebViewClient() {
                         private void take(String url) {
-                            if (!once.compareAndSet(false, true)) return;   // 只处理第一次
-                            handled[0] = true;
-                            if (url != null && url.startsWith("zcode://")) {
-                                // 某些情况下 window.open 直接给的就是回调，交给同一套逻辑
-                                pendingOAuthCallback = url;
-                                oauthRetries = 0;
-                            } else {
-                                openExternal(url);
-                            }
+                            if (!once.compareAndSet(false, true)) return;
+                            openExternal(url);
                             try { proxy.destroy(); } catch (Exception ignored) {}
                         }
                         @Override public boolean shouldOverrideUrlLoading(WebView v, android.webkit.WebResourceRequest req) {
@@ -739,18 +740,14 @@ public class MainActivity extends Activity {
                         }
                         @Override public void onPageStarted(WebView v, String url, android.graphics.Bitmap favicon) {
                             super.onPageStarted(v, url, favicon);
-                            // 兜底：有些实现不回调 shouldOverrideUrlLoading，但一定会回调这里。
-                            // 必须是 http(s) 才截，否则会把 about:blank 也当外链打开。
-                            if (url != null && (url.startsWith("http://") || url.startsWith("https://"))) {
-                                take(url);
-                            }
+                            if (url != null && (url.startsWith("http://") || url.startsWith("https://"))) take(url);
                         }
                     });
                     transport.setWebView(proxy);
                     resultMsg.sendToTarget();
                     return true;
                 } catch (Exception e) {
-                    Log.w(TAG, "onCreateWindow 处理失败，回退默认：" + e);
+                    Log.w(TAG, "onCreateWindow 处理失败：" + e);
                     return false;
                 }
             }

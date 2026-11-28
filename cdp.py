@@ -9,6 +9,7 @@ import json
 import os
 import socket
 import sys
+import time
 
 def _discover_socket(pkg=None):
     """自动发现 WebView devtools abstract socket 名。
@@ -97,11 +98,26 @@ def _require_socket():
     return SOCK_NAME
 
 
-def http_get(sock_path, path):
-    """对 devtools unix socket 发一个最小 HTTP/1.1 GET。"""
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(10)
-    s.connect(sock_path)
+def http_get(sock_path, path, retries=6):
+    """对 devtools unix socket 发一个最小 HTTP/1.1 GET。
+
+    devtools 的 abstract socket 一次只接受一个连接，前一个没完全释放时会
+    返回 EAGAIN（BlockingIOError: [Errno 11]）。实测连着查状态时经常撞上，
+    这里做有限重试，避免把「连接忙」误判成「页面挂了」。
+    """
+    last = None
+    for attempt in range(retries):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(10)
+        try:
+            s.connect(sock_path)
+            break
+        except (BlockingIOError, OSError) as e:
+            last = e
+            s.close()
+            if attempt == retries - 1:
+                raise
+            time.sleep(0.5 * (attempt + 1))
     req = (
         f"GET {path} HTTP/1.1\r\n"
         "Host: localhost\r\n"
