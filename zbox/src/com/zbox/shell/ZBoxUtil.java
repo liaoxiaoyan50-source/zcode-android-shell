@@ -12,6 +12,8 @@ import java.util.Map;
  * 抽出来的目的：这些函数原先散在 MainActivity 里，因为继承 Activity
  * 而无法在普通 JVM 上跑单元测试，导致「日志取末尾」「配置解析」
  * 这类容易写错的逻辑只能靠装机试。放在这里可以直接 JUnit 覆盖。
+ *
+ * 注：原 originAllowed()（bridge 跨域判定）随 2026-11-28 移除 bridge 一并删除。
  */
 public final class ZBoxUtil {
 
@@ -71,17 +73,5 @@ public final class ZBoxUtil {
         String v = cfg.get(key);
         if (v == null) return def;
         try { return Integer.parseInt(v.trim()); } catch (NumberFormatException e) { return def; }
-    }
-
-    /**
-     * 判断 Origin 是否允许跨域访问 bridge。
-     *
-     * 无 Origin（同源/非浏览器客户端）与 "null"（WebView 的 file:// 页面）放行，
-     * 其余只允许 127.0.0.1 / localhost。与 bridge.cjs 的 originAllowed() 保持一致。
-     */
-    public static boolean originAllowed(String origin) {
-        if (origin == null || origin.isEmpty()) return true;
-        if ("null".equals(origin)) return true;
-        return origin.matches("^https?://(127\\.0\\.0\\.1|localhost)(:\\d+)?$");
     }
 }

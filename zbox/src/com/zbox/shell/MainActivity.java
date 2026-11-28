@@ -18,7 +18,6 @@ import android.widget.TextView;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -28,23 +27,19 @@ import java.net.URL;
 
 /**
  * ZBox — ZCode 安卓壳。
- * 引导流程：root 检查 → 解压 Layer1(ubuntu rootfs, APK assets) → Layer2(node+zcode+bridge)
+ * 引导流程：root 检查 → 解压 Layer1(ubuntu rootfs, APK assets) → Layer2(node+zcode)
  *           → Layer3(官方 server+web UI，带版本戳自动重装)
- *           → root 挂载 + chroot 拉起官方 server 与 bridge.cjs → WebView 打开官方 UI。
+ *           → root 挂载 + chroot 拉起官方 server → WebView 打开官方 UI。
  * 侧边栏切换：音量上键 —— 向 WebView 派发 Ctrl+B，
  *             走官方 UI 的 toggleSidebar 快捷键处理器（CmdOrCtrl+b 全局绑定）。
  */
 public class MainActivity extends Activity {
     static final String TAG = "ZBox";
-    /** 端口等取 assets/zbox.conf，避免 4 处各自写死导致静默失配 */
-    int BRIDGE_PORT = 32123;
+    /** 端口等取 assets/zbox.conf，避免多处各自写死导致静默失配 */
     int ZSERVER_PORT = 3030;
     String WORKSPACE_SRC = "/storage/emulated/0/Zcode";
     /** 单个 su 脚本的执行上限，超时即销毁进程 */
     static final long SU_TIMEOUT_MS = 300_000L;
-
-    /** bridge 鉴权 token：App 随机生成，随引导注入 bridge 环境 + WebView URL */
-    String bridgeToken;
 
     File filesDir, rootfsDir;
     FrameLayout root;
@@ -64,7 +59,6 @@ public class MainActivity extends Activity {
         rootfsDir = new File(filesDir, "rootfs");
         ui = new Handler(Looper.getMainLooper());
         loadConfig();
-        try { bridgeToken = ensureBridgeToken(); } catch (Exception e) { fail("token 生成失败: " + e); }
 
         root = new FrameLayout(this);
         root.setBackgroundColor(0xFF101418);
@@ -146,11 +140,10 @@ public class MainActivity extends Activity {
     void loadConfig() {
         try {
             java.util.Map<String, String> cfg = ZBoxUtil.parseConfig(readAsset("zbox.conf"));
-            BRIDGE_PORT = ZBoxUtil.intOr(cfg, "ZBOX_BRIDGE_PORT", BRIDGE_PORT);
             ZSERVER_PORT = ZBoxUtil.intOr(cfg, "ZSERVER_PORT", ZSERVER_PORT);
             String ws = cfg.get("ZBOX_WORKSPACE_SRC");
             if (ws != null && !ws.isEmpty()) WORKSPACE_SRC = ws;
-            log("配置：server=" + ZSERVER_PORT + " bridge=" + BRIDGE_PORT);
+            log("配置：server=" + ZSERVER_PORT);
         } catch (Exception e) {
             log("配置读取失败，用默认值：" + e);
         }
@@ -167,26 +160,12 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** 读取或生成 bridge 鉴权 token（持久化在 filesDir，重装/重启保持一致） */
-    String ensureBridgeToken() throws Exception {
-        File f = new File(filesDir, "bridge-token");
-        if (f.exists()) {
-            byte[] b = readAll(new FileInputStream(f));
-            String t = new String(b, StandardCharsets.UTF_8).trim();
-            if (!t.isEmpty()) return t;
-        }
-        String t = java.util.UUID.randomUUID().toString().replace("-", "");
-        try (FileOutputStream fo = new FileOutputStream(f)) { fo.write(t.getBytes(StandardCharsets.UTF_8)); }
-        return t;
-    }
-
-    /** 写一个 root 侧脚本（占位符 %R%/%F%/%WS%/%TOKEN% 由这里替换成真实值） */
+    /** 写一个 root 侧脚本（占位符 %R%/%F%/%WS% 由这里替换成真实值） */
     String writeScript(String name, String body) throws Exception {
         String real = body
                 .replace("%R%", rootfsDir.getAbsolutePath())
                 .replace("%F%", filesDir.getAbsolutePath())
-                .replace("%WS%", WORKSPACE_SRC)
-                .replace("%TOKEN%", bridgeToken);
+                .replace("%WS%", WORKSPACE_SRC);
         File f = new File(filesDir, name);
         try (FileOutputStream fo = new FileOutputStream(f)) { fo.write(real.getBytes(StandardCharsets.UTF_8)); }
         if (!f.setReadable(true, false)) log("warn: setReadable failed " + name);
@@ -204,8 +183,8 @@ public class MainActivity extends Activity {
             log("root: " + firstLine(r0));
             if (!r0.contains("uid=0")) { fail("未获得 root（chroot 必需）\n" + r0); return; }
             boolean l1ok = r0.contains("L1_OK"), l2ok = r0.contains("L2_OK");
-            // 这行输出原先无人读取，等于白探测；现在如实反映到界面
-            if (r0.contains("BRIDGE_UP")) log("bridge 已在运行中");
+            // L2 缺失不算致命（下面 install_layer 会从工作区的 tar 装），但要让用户看见
+            if (!l2ok) log("Layer2 未安装，将尝试从 " + WORKSPACE_SRC + " 安装");
 
             // 1) Layer1: 解压 ubuntu rootfs（首次）
             if (!l1ok) {
@@ -229,7 +208,7 @@ public class MainActivity extends Activity {
                 else log("Layer1 完成（临时包删除失败：" + t1 + "）");
             } else log("Layer1 已就绪");
 
-            // 2) boot: 挂载 + Layer2/Layer3（缺则从工作区取）+ 拉起 zserver 与 bridge
+            // 2) boot: 挂载 + Layer2/Layer3（缺则从工作区取）+ 拉起 zserver
             log("挂载 + 启动官方 server…");
             // 引导脚本从 assets 读取，不再拼接 Java 字符串：
             // 原先 30 行 shell 内嵌在 Java 里，改一个引号就要重编译 APK 才能验证。
@@ -246,7 +225,12 @@ public class MainActivity extends Activity {
             if (r2.contains("L2_NOT_FOUND")) { fail("缺少 layer2.tar.gz（放到 " + WORKSPACE_SRC + "）"); return; }
             if (r2.contains("L2_INSTALLED")) log("Layer2 安装完成");
             if (r2.contains("L3_INSTALLED")) log("Layer3（官方 server+UI）安装完成");
-            if (r2.contains("NO_ZSERVER")) log("提示：未找到官方 server 层，仅桥接模式");
+            // 没有官方 server 层就直接失败：兜底 UI 已移除，再等等也只是空等 60s
+            if (r2.contains("NO_ZSERVER")) {
+                fail("缺少 layer3（官方 server + web UI）\n把 layer3.tar.gz 放到 "
+                        + WORKSPACE_SRC + " 后重开 App");
+                return;
+            }
             // 工作区挂载结果（原先静默，导致「选择文件夹」无子目录却查不到原因）
             if (r2.contains("WS_READY_EXISTING")) log("工作区已就绪（沿用既有挂载）");
             else if (r2.contains("WS_MOUNTED_SDCARD")) log("工作区已挂载（sdcard）");
@@ -258,42 +242,32 @@ public class MainActivity extends Activity {
             if (r2.contains("PTY_MISSING")) log("⚠ 伪终端不可用（终端将无法打开）");
             else if (r2.contains("PTY_READY")) log("伪终端就绪");
 
-            // 3) 等官方 server 就绪；桥作兜底
+            // 3) 等官方 server 就绪（唯一 Web UI 来源；无兜底 UI，
+            //    起不来就停在原生状态页把原因和日志末尾显示出来）
             log("等待官方 UI server (127.0.0.1:" + ZSERVER_PORT + ")…");
             boolean up = false;
-            // 记录实际就绪端口：原实现两个分支都只置 up=true，
-            // 而 openWeb() 写死 3030，导致回退到桥之后仍然打开 3030 → 必然白屏。
-            int readyPort = 0;
             for (int i = 0; i < 60; i++) {
-                if (httpOk("http://127.0.0.1:" + ZSERVER_PORT + "/api/server-info", 1500)) { up = true; readyPort = ZSERVER_PORT; break; }
+                if (httpOk("http://127.0.0.1:" + ZSERVER_PORT + "/api/server-info", 1500)) { up = true; break; }
                 Thread.sleep(1000);
-            }
-            if (!up) {
-                log("官方 server 未就绪，回退桥接模式…");
-                for (int i = 0; i < 30; i++) {
-                    if (httpOk("http://127.0.0.1:" + BRIDGE_PORT + "/status", 1500)) { up = true; readyPort = BRIDGE_PORT; break; }
-                    Thread.sleep(1000);
-                }
             }
             if (!up) {
                 // 只取末尾：报错在最后，全量读大日志既慢又可能 OOM
                 String tail = readTail(new File(filesDir, "zserver.log"), 4096);
-                tail += "\n--- bridge ---\n" + readTail(new File(filesDir, "bridge.log"), 2048);
-                fail("server 未就绪\n" + tail);
+                fail("官方 server 未就绪（127.0.0.1:" + ZSERVER_PORT + "）\n"
+                        + "常见原因见下方 zserver.log 末尾；若提示缺文件，"
+                        + "把 " + WORKSPACE_SRC + "/layer3.tar.gz 更新到最新后重开 App\n" + tail);
                 return;
             }
             log("server 就绪 ✓ 打开官方 UI");
 
             // 4) WebView
-            final int port = readyPort;
-            ui.post(() -> openWeb(port));
+            ui.post(this::openWeb);
         } catch (Exception e) {
             fail("异常: " + e);
         }
     }
 
-    void openWeb(final int readyPortArg) {
-        int port = readyPortArg == 0 ? ZSERVER_PORT : readyPortArg;
+    void openWeb() {
         web = new WebView(this);
         // 打开 WebView 远程调试：之后可用 chrome://inspect（USB/端口转发）或
         // CDP 直连 http://127.0.0.1:9222/json 检查真实 DOM、改 CSS 即时预览。
@@ -318,11 +292,9 @@ public class MainActivity extends Activity {
         s.setSupportZoom(false);            // 官方 UI 自带缩放控件，禁用系统双击缩放
         s.setBuiltInZoomControls(false);
         s.setTextZoom(100);                 // 不跟随系统字体缩放，避免布局抖动
-        // 本地 127.0.0.1 页面不需要 file:// 访问能力。
-        // 但桥模式要加载 file:///android_asset/ —— 该路径由 allowFileAccess 控制，
-        // 所以只在官方 UI 模式下关闭。
+        // 只加载 127.0.0.1 的官方 UI，不需要 file:// 访问能力。
         s.setAllowFileAccess(false);
-        loadedPort = port;
+        loadedPort = ZSERVER_PORT;
         // OAuth 回调拦截：授权完成后网站回跳 zcode://oauth/callback?code=…&state=…，
         // 该 scheme 在 WebView 里解析不了（ERR_UNKNOWN_URL_SCHEME）。桌面版靠系统协议处理
         // 把 URL 转给 renderer；纯 web 构建的 platform.onOAuthCallback 是空函数，所以我们在
@@ -359,24 +331,13 @@ public class MainActivity extends Activity {
         root.removeAllViews();
         root.addView(web, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        // 桥模式没有自带首页（bridge 只提供 /status /send /events 等 JSON 接口），
-        // 直接打开 32123 会是 404。这时用打包进 assets 的桥 UI。
-        if (port == BRIDGE_PORT) {
-            log("使用内置桥接界面");
-            // android_asset 需要 file 访问能力，桥模式单独打开
-            s.setAllowFileAccess(true);
-            // token 经加载 URL 注入（不再走 /token 免鉴权端点）
-            web.loadUrl("file:///android_asset/www/index.html?port=" + BRIDGE_PORT
-                    + "&token=" + bridgeToken);
-        } else {
-            // 官方 UI 模式：侧边栏切换走 音量上键（派发 Ctrl+B），
-            // 不再加悬浮按钮（官方 web 形态本身没有切换按钮——toggle 被门控在
-            // usesCustomCaptionArea = isWindowsDesktop || isLinuxDesktop）
-            // 加 cache-buster：index.html 由 zserver 直接托管，WebView 会按 URL
-            // 缓存它；改完 web/index.html（如窄屏 CSS 补丁）后不换 URL 就永远拿到
-            // 旧版本，表现为「改了 HTML 但界面没变」。
-            web.loadUrl("http://127.0.0.1:" + port + "/?zb=" + System.currentTimeMillis());
-        }
+        // 官方 UI 模式：侧边栏切换走 音量上键（派发 Ctrl+B），
+        // 不再加悬浮按钮（官方 web 形态本身没有切换按钮——toggle 被门控在
+        // usesCustomCaptionArea = isWindowsDesktop || isLinuxDesktop）
+        // 加 cache-buster：index.html 由 zserver 直接托管，WebView 会按 URL
+        // 缓存它；改完 web/index.html（如窄屏 CSS 补丁）后不换 URL 就永远拿到
+        // 旧版本，表现为「改了 HTML 但界面没变」。
+        web.loadUrl("http://127.0.0.1:" + ZSERVER_PORT + "/?zb=" + System.currentTimeMillis());
     }
 
     /**

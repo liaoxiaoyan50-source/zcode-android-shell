@@ -19,7 +19,6 @@ import static org.junit.Assert.assertTrue;
  *   - firstLine：root 检查结果展示
  *   - readTail：日志取末尾（曾误取开头，导致报错永远看不到）
  *   - parseConfig / intOr：端口配置解析（曾 4 处各自写死导致静默失配）
- *   - originAllowed：跨域判定（bridge 加鉴权后的安全边界）
  */
 public class ZBoxUtilTest {
 
@@ -94,9 +93,9 @@ public class ZBoxUtilTest {
 
     @Test
     public void parseConfig_skipsCommentsAndBlankLines() {
-        String txt = "# comment\n\nZBOX_BRIDGE_PORT=32123\n  ZSERVER_PORT = 3030  \n";
+        String txt = "# comment\n\nPORT_A=32123\n  ZSERVER_PORT = 3030  \n";
         Map<String, String> cfg = ZBoxUtil.parseConfig(txt);
-        assertEquals("32123", cfg.get("ZBOX_BRIDGE_PORT"));
+        assertEquals("32123", cfg.get("PORT_A"));
         assertEquals("3030", cfg.get("ZSERVER_PORT"));
         assertEquals(2, cfg.size());
     }
@@ -125,24 +124,4 @@ public class ZBoxUtilTest {
         assertEquals(1, ZBoxUtil.intOr(null, "P", 1));
     }
 
-    // ---------- originAllowed ----------
-
-    @Test
-    public void originAllowed_acceptsLocalAndNonBrowser() {
-        assertTrue(ZBoxUtil.originAllowed(null));            // curl 等无 Origin
-        assertTrue(ZBoxUtil.originAllowed(""));              // 空
-        assertTrue(ZBoxUtil.originAllowed("null"));          // WebView file://
-        assertTrue(ZBoxUtil.originAllowed("http://127.0.0.1:32123"));
-        assertTrue(ZBoxUtil.originAllowed("http://localhost:32123"));
-        assertTrue(ZBoxUtil.originAllowed("https://127.0.0.1"));
-    }
-
-    @Test
-    public void originAllowed_rejectsExternal() {
-        assertFalse(ZBoxUtil.originAllowed("https://evil.com"));
-        assertFalse(ZBoxUtil.originAllowed("http://127.0.0.1.evil.com")); // 前缀伪装
-        assertFalse(ZBoxUtil.originAllowed("http://localhost.evil.com"));
-        assertFalse(ZBoxUtil.originAllowed("file:///etc/passwd"));
-        assertFalse(ZBoxUtil.originAllowed("http://192.168.1.5:32123"));
-    }
 }

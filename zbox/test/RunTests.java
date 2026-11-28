@@ -52,8 +52,8 @@ public class RunTests {
         isTrue("非字符边界不抛异常", ZBoxUtil.readTail(cn, 31).length() > 0);
 
         System.out.println("== parseConfig ==");
-        Map<String,String> cfg = ZBoxUtil.parseConfig("# c\n\nZBOX_BRIDGE_PORT=32123\n  ZSERVER_PORT = 3030  \n");
-        eq("端口1", "32123", cfg.get("ZBOX_BRIDGE_PORT"));
+        Map<String,String> cfg = ZBoxUtil.parseConfig("# c\n\nPORT_A=32123\n  ZSERVER_PORT = 3030  \n");
+        eq("端口1", "32123", cfg.get("PORT_A"));
         eq("端口2", "3030", cfg.get("ZSERVER_PORT"));
         eq("条目数", 2, cfg.size());
         Map<String,String> m2 = ZBoxUtil.parseConfig("noequals\n=novalue\nA=1");
@@ -66,19 +66,6 @@ public class RunTests {
         eq("非法回退", 1, ZBoxUtil.intOr(c2, "BAD", 1));
         eq("缺失回退", 1, ZBoxUtil.intOr(c2, "MISSING", 1));
         eq("null map", 1, ZBoxUtil.intOr(null, "P", 1));
-
-        System.out.println("== originAllowed ==");
-        isTrue("null 放行", ZBoxUtil.originAllowed(null));
-        isTrue("空串放行", ZBoxUtil.originAllowed(""));
-        isTrue("file:// (null) 放行", ZBoxUtil.originAllowed("null"));
-        isTrue("127.0.0.1", ZBoxUtil.originAllowed("http://127.0.0.1:32123"));
-        isTrue("localhost", ZBoxUtil.originAllowed("http://localhost:32123"));
-        isTrue("https 127", ZBoxUtil.originAllowed("https://127.0.0.1"));
-        isTrue("拒绝 evil.com", !ZBoxUtil.originAllowed("https://evil.com"));
-        isTrue("拒绝前缀伪装", !ZBoxUtil.originAllowed("http://127.0.0.1.evil.com"));
-        isTrue("拒绝 localhost 伪装", !ZBoxUtil.originAllowed("http://localhost.evil.com"));
-        isTrue("拒绝 file://", !ZBoxUtil.originAllowed("file:///etc/passwd"));
-        isTrue("拒绝内网 IP", !ZBoxUtil.originAllowed("http://192.168.1.5:32123"));
 
         System.out.println("\n结果: PASS=" + pass + " FAIL=" + fail);
         if (fail > 0) System.exit(1);
