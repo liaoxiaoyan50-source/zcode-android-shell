@@ -29,6 +29,8 @@ on:
 
 env:
   LAYER1_ASSET_NAME: layer1.tar.gz
+  # layer2/layer3 与版本戳所在的 Release（见 .zbox-build/publish-layers.sh）
+  LAYER_TAG: runtime-layers
 
 permissions:
   contents: write
@@ -109,6 +111,39 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      # layer2/layer3 也打进 APK 的 assets，目标是「装一个 APK 就能用」。
+      # 原先这三层是分开的：APK 只含 layer1，layer2/3 要手工拷到
+      # /storage/emulated/0/Zcode/，只装 APK 会直接 L2_NOT_FOUND 失败。
+      # 现在改为首次启动由 MainActivity 从 assets 装到 rootfs。
+      - name: Fetch layer2 + layer3 (runtime layers from Release)
+        run: |
+          set -e
+          fetch() {  # fetch <asset名> <输出路径> <期望最小字节>
+            NAME=$1; OUT=$2; MIN=$3
+            if [ -f "$OUT" ]; then echo "已存在 $OUT，跳过"; return 0; fi
+            ID=$(gh api "repos/${{ github.repository }}/releases/tags/${{ env.LAYER_TAG }}" \
+              --jq ".assets[] | select(.name == \"$NAME\") | .id" 2>/dev/null || true)
+            if [ -z "$ID" ] || [ "$ID" = "null" ]; then
+              echo "::error::Release ${{ env.LAYER_TAG }} 里没有 $NAME"
+              echo "请先在本地执行 .zbox-build/publish-layers.sh 上传。"
+              return 1
+            fi
+            echo "== 下载 $NAME (asset id=$ID) =="
+            gh api "repos/${{ github.repository }}/releases/assets/$ID" \
+              -H "Accept: application/octet-stream" > "$OUT"
+            SZ=$(wc -c < "$OUT")
+            ls -lh "$OUT"
+            [ "$SZ" -ge "$MIN" ] || { echo "::error::$NAME 只有 $SZ 字节，小于下限 $MIN"; return 1; }
+            tar -tzf "$OUT" > /dev/null
+            echo "  tar 完整性 OK，条目数 $(tar -tzf "$OUT" | wc -l)"
+          }
+          fetch layer2.tar.gz zbox/assets/layer2.tar.gz 80000000
+          fetch layer3.tar.gz zbox/assets/layer3.tar.gz 20000000
+          fetch layer2.ver   zbox/assets/layer2.ver   1
+          fetch layer3.ver   zbox/assets/layer3.ver   1
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Fetch android.jar
         run: |
           mkdir -p zbox/.build
@@ -136,8 +171,12 @@ jobs:
           fi
 
           # link（含 assets：layer1 rootfs + 启动脚本）
+          # -0 .tar.gz：强制 layer1 保持 STORE（未压缩）。assetSize() 依赖
+          # openFd().getLength()，而只有未压缩资产才有真实 FD；压缩了就会
+          # 退回「把 126MB 读一遍」只为拿长度。详见 zbox/build.sh 同处注释。
           aapt2 link -o "$W/base.apk" -I "$AJ" \
             --manifest "$P/AndroidManifest.xml" -A "$P/assets" $RES_ARG \
+            -0 .tar.gz \
             --min-sdk-version 26 --target-sdk-version 28
 
           # 编译
@@ -179,6 +218,26 @@ jobs:
           unzip -l zbox/zbox-debug.apk | grep -E "layer1.tar.gz|zboot.sh|zcheck.sh" || {
             echo "::error::APK 缺少关键 assets"; exit 1;
           }
+          # 一装就用的前提：layer2/layer3 必须在 APK 里。
+          # 缺了它们，装完启动会停在「缺少 layer2.tar.gz」——正是本次要消除的形态。
+          echo "--- assets 里必须有 layer2/layer3 与版本戳 ---"
+          LIST=$(unzip -l zbox/zbox-debug.apk)
+          MISSING=0
+          for n in layer2.tar.gz layer3.tar.gz layer2.ver layer3.ver; do
+            if printf '%s' "$LIST" | grep -q "assets/$n"; then
+              echo "  ✓ assets/$n"
+            else
+              echo "::error::APK 缺少 assets/$n（装完会起不来）"; MISSING=1
+            fi
+          done
+          [ "$MISSING" = "0" ] || exit 1
+          # 尺寸反查：layer1 必须是 STORE（未压缩），且三个 layer 合计要够大，
+          # 否则说明打进了一个空壳/被截断的 tar。
+          echo "--- asset 尺寸核对 ---"
+          unzip -l zbox/zbox-debug.apk | awk '/assets\/layer[123]\.tar\.gz/ {print "  ", $1, $4; s+=$1} END {print "  合计", s}'
+          TOT=$(unzip -l zbox/zbox-debug.apk | awk '/assets\/layer[123]\.tar\.gz/ {s+=$1} END {print s+0}')
+          [ "$TOT" -ge 240000000 ] || { echo "::error::三个 layer 合计仅 $TOT 字节，疑似打包不全"; exit 1; }
+          echo "  合计 $TOT 字节，符合预期"
 
       # 不传 Actions Artifact：免费账号的 Artifact 配额只有 500MB，很容易打满
       # （报 "Artifact storage quota has been hit"）。改用 Release 附件——
