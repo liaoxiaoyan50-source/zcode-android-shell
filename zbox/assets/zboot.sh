@@ -318,7 +318,14 @@ if [ "$ZSERVER_UP" = "0" ] && [ -f $R/opt/zserver/bin/zserver.sh ]; then
     wait_zserver_port && ZSERVER_UP=1 && echo ZSERVER_READY_AFTER_WAIT \
       || echo ZSERVER_START_TIMEOUT
   fi
-else echo NO_ZSERVER; fi
+elif [ "$ZSERVER_UP" = "0" ]; then
+  # 只有「真的没有 zserver 层」才报 NO_ZSERVER。
+  # 这里必须是 elif 而不是 else：ZSERVER_UP=1（服务已在跑）时若落进 else，
+  # 会同时打出 ZSERVER_RUNNING 和 NO_ZSERVER，Java 侧看到 NO_ZSERVER 就判启动失败、
+  # 直接 return，WebView 永远不会被创建 —— 界面就停在原生状态页上。
+  # 这个坑是把原来的 elif 链改成分段 if 时引入的，实测复现过。
+  echo NO_ZSERVER
+fi
 
 # ---------- 5.1 在 zserver 的挂载命名空间里补挂工作区 ----------
 # 为什么必须补这一步（实测根因）：
