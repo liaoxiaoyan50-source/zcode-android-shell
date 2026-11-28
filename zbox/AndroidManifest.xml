@@ -23,6 +23,27 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+
+            <!--
+              OAuth 回调入口：授权在系统浏览器完成后，网站会跳
+                zcode://oauth/callback?code=...&state=...
+              没有这个 intent-filter，系统会报「没有应用可处理此操作」，
+              登录永远停住 —— 这正是「授权后一直停在这个页面」的最后一环。
+
+              singleTask 已在上面声明，回调会走 onNewIntent 复用现有实例，
+              而不是重新创建 Activity（否则会把正在跑的 WebView 销毁、
+              用户还得再等一次解压/启动）。
+
+              注意：Android 12+ 对隐式 intent 要求 android:exported="true"（已声明）。
+              另外 custom scheme 不需要 host 校验，保持最宽松以兼容 zcode://
+              的两种写法（zcode://oauth/callback 与 zcode:///oauth/callback）。
+            -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="zcode" />
+            </intent-filter>
         </activity>
     </application>
 </manifest>

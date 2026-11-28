@@ -55,6 +55,48 @@ public class MainActivity extends Activity {
     String pendingOAuthCallback;
     /** 补发重试计数：本地 UI 的 React useEffect 注册钩子可能晚于 onPageFinished */
     int oauthRetries = 0;
+    /** 登录后复查计数：见 verifyLoginSettled */
+    int loginRecheck = 0;
+
+    /**
+     * 接收 zcode:// OAuth 回调（配合 AndroidManifest 里的 intent-filter）。
+     *
+     * 为什么需要：授权页现在改成在系统浏览器里打开（见 onCreateWindow），
+     * 用户在浏览器里点「允许」后，网站会跳 zcode://oauth/callback?code=...，
+     * 由系统把这个 intent 交回本 App。没有这条链路，浏览器端授权完也没人接收，
+     * 表现就是「授权完一直停在这个页面」。
+     *
+     * singleTask + 已存在的实例 → 走这里；首次冷启动则走 onCreate 里的 handleIntent。
+     */
+    @Override protected void onNewIntent(android.content.Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleIntent(intent);
+    }
+
+    /** 从 intent 里取 zcode:// 回调并交给 WebView 那套交付逻辑。 */
+    void handleIntent(android.content.Intent intent) {
+        if (intent == null || intent.getData() == null) return;
+        String u = intent.getData().toString();
+        if (!u.startsWith("zcode://")) return;
+        if (!u.contains("oauth/callback")) {
+            // 其余 zcode://（share/import、workspace/open）本壳不支持，忽略
+            log("忽略不支持的链接：" + u);
+            return;
+        }
+        log("收到系统回调，正在完成登录…");
+        pendingOAuthCallback = u;
+        oauthRetries = 0;
+        // WebView 可能还没创建（冷启动直接点授权链接）：等它起来后由
+        // onPageFinished → deliverPendingOAuth 交付，这里不强行 loadUrl。
+        ui.post(() -> {
+            if (web != null) {
+                deliverPendingOAuth();
+            } else {
+                log("UI 尚未就绪，回调已暂存，稍后自动交付");
+            }
+        });
+    }
 
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -76,6 +118,11 @@ public class MainActivity extends Activity {
         log("ZBox v0.1 启动…");
 
         new Thread(this::bootstrap).start();
+
+        // 冷启动时若本身是 zcode:// 回调拉起的（浏览器授权后直接跳转，App 未在运行），
+        // 回调就在 onCreate 的 intent 里。此时 WebView 还没建，
+        // handleIntent 只暂存 URL，等 openWeb → onPageFinished 再交付。
+        handleIntent(getIntent());
     }
 
     void log(final String s) {
@@ -461,6 +508,46 @@ public class MainActivity extends Activity {
     }
 
     /**
+     * OAuth 交付后复查界面是否真的切到「已登录」。
+     *
+     * 为什么需要：回调交付只代表把 URL 交给了前端钩子，前端还要经 WebSocket RPC
+     * 找 server 兑换 token、再更新本地状态与路由。实测这段时间界面停在欢迎页，
+     * 而 server 侧 provider_config.json 里 apiKey 已经写好了 ——
+     * 用户看到的就是「授权完一直停在这个页面」，其实已经登录成功。
+     *
+     * 判据用登录页特有的按钮文案（「浏览器授权登录」），命中才重载：
+     * 不命中的情况（已经进了主界面）绝不能刷新，否则会把用户正在看的会话打断。
+     */
+    void verifyLoginSettled() {
+        if (web == null) return;
+        final String js =
+                "(function(){var t=document.body?document.body.innerText:'';"
+                + "return (t.indexOf('浏览器授权登录')>=0||t.indexOf('Sign in')>=0||"
+                + "t.indexOf('Welcome to ZCode')>=0||t.indexOf('欢迎来到 ZCode')>=0)?'STILL_LOGIN':'OK';})()";
+        web.evaluateJavascript(js, value -> {
+            if (value == null) return;
+            if (value.contains("STILL_LOGIN")) {
+                // 再等一轮：可能是 RPC 还没回来，重载太早会中断正在进行的兑换
+                loginRecheck++;
+                if (loginRecheck <= 1) {
+                    log("登录状态尚未生效，稍后自动刷新…");
+                    ui.postDelayed(MainActivity.this::verifyLoginSettled, 5000);
+                } else {
+                    log("登录状态未生效，正在刷新界面…");
+                    loginRecheck = 0;
+                    if (web != null) {
+                        web.loadUrl("http://127.0.0.1:" + loadedPort
+                                + "/?zbc=" + System.currentTimeMillis());
+                    }
+                }
+            } else {
+                log("登录已完成 ✓");
+                loginRecheck = 0;
+            }
+        });
+    }
+
+    /**
      * 按「包是否变过」决定是否清 WebView 缓存。
      *
      * 判据写进 SharedPreferences，所以判据本身必须能反映换包：
@@ -534,7 +621,17 @@ public class MainActivity extends Activity {
                     log("捕获 OAuth 回调，正在完成登录…");
                     pendingOAuthCallback = u;
                     oauthRetries = 0;
-                    v.loadUrl("http://127.0.0.1:" + loadedPort + "/?zbc=" + System.currentTimeMillis());
+                    // 不能在 shouldOverrideUrlLoading 里同步 loadUrl：
+                    // 此刻当前页面正处于「要跳到 zcode:// 但被拦下」的中间状态，
+                    // 同步发起新导航会被上一条导航的收尾互相打断 ——
+                    // 实测表现为有时页面不重载、有时重载后仍停在登录页（虽然 token 已换到）。
+                    // 这里回到主线程下一轮再发起，等本轮导航决策彻底结束。
+                    ui.post(() -> {
+                        if (web != null) {
+                            web.loadUrl("http://127.0.0.1:" + loadedPort
+                                    + "/?zbc=" + System.currentTimeMillis());
+                        }
+                    });
                     return true;
                 }
                 // 其余 zcode://（share/import、workspace/open）本壳不支持，吞掉避免错误页
@@ -577,6 +674,71 @@ public class MainActivity extends Activity {
         // JS 控制台消息转发到 logcat（tag=ZBoxConsole）：官方 UI 的客户端侧报错
         // （如归档点击未产生服务器请求时的异常）只有这里能看到
         web.setWebChromeClient(new android.webkit.WebChromeClient() {
+            /**
+             * 拦截 window.open，改用系统浏览器打开。
+             *
+             * 为什么必须拦：官方 web 的 openExternal 实现就是
+             *   `openExternal: e => window.open(e, '_blank', 'noopener,noreferrer')`
+             * （见 web/assets/index-*.js）。桌面版跑在 Electron 里，window.open 会被
+             * 主进程接管并交给系统浏览器；而 WebView 里若不实现 onCreateWindow，
+             * 行为是**在当前 WebView 内就地打开**。
+             *
+             * 后果（实测）：点「浏览器授权登录」后，WebView 自己跳到了
+             *   https://zchat.z.ai/auth/oauth/authorize?...
+             * 用户看到的授权页被塞在 App 里，授权完成后既回不到本地 UI，
+             * 也拿不到 zcode:// 回调 —— 表现就是「授权完一直停在这个页面」。
+             *
+             * 现在把外部 http(s) 一律交给系统浏览器：
+             *   授权在浏览器里完成 → 回调 zcode:// 由系统的 intent 处理
+             *   （或由本 Activity 的 intent-filter 接住，见 AndroidManifest）。
+             * 内部 127.0.0.1 的导航仍然留在 WebView 内。
+             */
+            @Override public boolean onCreateWindow(WebView view, boolean isDialog,
+                                                    boolean isUserGesture, android.os.Message resultMsg) {
+                // 拿不到 WebView 的创建消息时不接管，返回 false 让默认行为继续
+                if (resultMsg == null) return false;
+                try {
+                    WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
+                    // 用一个临时 WebView 承载 URL，然后在 shouldOverrideUrlLoading 里
+                    // 交给系统浏览器并立刻释放 —— 这是 WebView 里截获 window.open
+                    // 目标地址的标准做法（onCreateWindow 本身拿不到 URL）。
+                    final WebView proxy = new WebView(MainActivity.this);
+                    proxy.setWebViewClient(new WebViewClient() {
+                        @Override public boolean shouldOverrideUrlLoading(WebView v, android.webkit.WebResourceRequest req) {
+                            openExternal(req.getUrl().toString());
+                            v.destroy();
+                            return true;
+                        }
+                    });
+                    transport.setWebView(proxy);
+                    resultMsg.sendToTarget();
+                    return true;
+                } catch (Exception e) {
+                    Log.w(TAG, "onCreateWindow 处理失败，回退默认：" + e);
+                    return false;
+                }
+            }
+
+            /** 用系统浏览器打开外部链接；失败则退回 WebView 内加载并提示。 */
+            private void openExternal(String url) {
+                try {
+                    android.content.Intent i = new android.content.Intent(android.content.Intent.ACTION_VIEW,
+                            android.net.Uri.parse(url));
+                    i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(i);
+                    log("已在系统浏览器中打开：" + shortUrl(url));
+                } catch (Exception e) {
+                    log("⚠ 无法打开系统浏览器，改为当前页加载：" + shortUrl(url));
+                    if (web != null) web.loadUrl(url);
+                }
+            }
+
+            private String shortUrl(String u) {
+                if (u == null) return "?";
+                int q = u.indexOf('?');
+                return q > 0 ? u.substring(0, q) : u;
+            }
+
             @Override public boolean onConsoleMessage(android.webkit.ConsoleMessage m) {
                 Log.w("ZBoxConsole", "[" + m.messageLevel() + "] " + m.message());
                 return true;
@@ -620,6 +782,13 @@ public class MainActivity extends Activity {
                 if (value.contains("SENT")) {
                     log("OAuth 回调已交付，登录完成中…");
                     pendingOAuthCallback = null; oauthRetries = 0;
+                    // 交付成功 ≠ 界面已变成登录后状态：前端要经 WebSocket RPC 向 server
+                    // 兑换 token 再切换路由，中间有几百毫秒到数秒的空窗。
+                    // 实测「授权后停在登录页」就是这个空窗 —— token 其实已写入
+                    // provider_config.json，但 React 还停在欢迎页，用户以为失败。
+                    // 这里延迟复查：若页面仍停在登录页（存在「浏览器授权登录」文案），
+                    // 就带 cache-buster 重载一次，让前端以已登录状态重新初始化。
+                    ui.postDelayed(MainActivity.this::verifyLoginSettled, 4000);
                 } else if (value.contains("ERR:")) {
                     log("OAuth 处理出错：" + value.replace("\"", ""));
                     pendingOAuthCallback = null; oauthRetries = 0;

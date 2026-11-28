@@ -21,10 +21,27 @@ def _discover_socket():
                 if "webview_devtools_remote_" in line:
                     name = line.strip().split()[-1]   # 形如 @webview_devtools_remote_12345
                     if name.startswith("@"):
-                        return "\0" + name[1:]
+                        sock = "\0" + name[1:]
+                        # 只返回真正存在的那一个：/proc/net/unix 里可能残留已退出进程的条目，
+                        # 取第一个会连到死 socket（表现为 connect 成功但 /json 无响应，或
+                        # SOCK_NAME 为 None 时直接 TypeError）。这里校验 socket 还在。
+                        if _socket_alive(sock):
+                            return sock
     except Exception:
         pass
     return None
+
+
+def _socket_alive(path):
+    """试探 unix socket 是否可连（用于过滤 /proc/net/unix 里的残留条目）。"""
+    try:
+        t = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        t.settimeout(1.0)
+        t.connect(path)
+        t.close()
+        return True
+    except Exception:
+        return False
 
 
 SOCK_NAME = _discover_socket()
