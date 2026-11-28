@@ -418,15 +418,29 @@ public class MainActivity extends Activity {
      * 要读它做缓存判据。老设备上这个文件曾被 root 侧 cp 成 0640，
      * 导致 Java 侧永远读到空串、缓存优化完全失效——这里不留同一个坑。
      */
+    /**
+     * 写版本戳并修权限。
+     *
+     * 必须用 root 写，不能用 Java FileOutputStream：
+     *   rootfs 是 root 侧 tar 解压出来的，目录属主是 1000:1000、权限 755，
+     *   而 App 自己的 uid 随安装而变（实测重装会从 10416 变到 10419）。
+     *   实测 App 对这个目录的权限位只有 r-x → FileOutputStream 直接抛
+     *   EACCES，异常被外层 catch 吞掉只留一行 warn，表现是「启动正常、
+     *   但版本戳永远写不进去」，于是每次启动都重复解压 120MB。
+     *   这里改走 su 写（root 才能落盘），并 chmod 644 让 App 之后读得到
+     *   （applyCachePolicy 要靠它判断是否清 WebView 缓存）。
+     */
     void writeVersionStamp(File out, String ver) throws Exception {
-        File dir = out.getParentFile();
-        if (dir != null && !dir.isDirectory() && !dir.mkdirs()) {
-            throw new java.io.IOException("无法创建目录 " + dir);
+        String body = "#!/system/bin/sh\n"
+                + "mkdir -p '" + out.getParentFile().getAbsolutePath() + "' && "
+                + "printf '%s\\n' '" + ver + "' > '" + out.getAbsolutePath() + "' && "
+                + "chmod 644 '" + out.getAbsolutePath() + "' && echo STAMP_OK\n";
+        String path = writeScript("zstamp_" + out.getName().replaceAll("[^A-Za-z0-9]", "_") + ".sh", body);
+        String r = su(path);
+        if (!r.contains("STAMP_OK")) {
+            // 不静默：戳写不进去会导致每次启动重复解压，必须让日志能看出来
+            log("warn: 版本戳写入失败 " + out.getName() + "：" + firstLine(r));
         }
-        try (FileOutputStream fo = new FileOutputStream(out)) {
-            fo.write((ver + "\n").getBytes(StandardCharsets.UTF_8));
-        }
-        if (!out.setReadable(true, false)) log("warn: setReadable 失败 " + out);
     }
 
     /**
