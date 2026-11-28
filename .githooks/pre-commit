@@ -1,0 +1,94 @@
+#!/bin/sh
+# pre-commit 门禁：只做「快、稳、零依赖」的检查。
+#
+# 设计原则：慢检查（编译 APK、下载 android.jar）绝不放在这里，
+# 否则会被 git commit --no-verify 绕过——门禁一旦让提交变慢，人就学会跳过它。
+# 大检查交给 CI（.github/workflows/verify.yml）。
+#
+# 检查项：
+#   1. 暂存区里的 .sh 语法（sh -n）
+#   2. 密钥/大文件误入库拦截
+#   3. 单测（改到 zbox/ 时才跑，约 2 秒）
+#   4. 未解决的冲突标记
+
+set -u
+cd "$(git rev-parse --show-toplevel)" || exit 1
+
+FAIL=0
+say()  { printf '%s\n' "$*"; }
+bad()  { printf '✗ %s\n' "$*" >&2; FAIL=1; }
+
+# ---------- 1. shell 脚本语法 ----------
+for f in $(git diff --cached --name-only --diff-filter=ACM | grep -E '\.sh$'); do
+  [ -f "$f" ] || continue
+  if ! sh -n "$f" 2>/dev/null; then
+    bad "shell 语法错误：$f"
+    sh -n "$f" || true
+  fi
+done
+
+# ---------- 2. 密钥与超大文件 ----------
+STAGED=$(git diff --cached --name-only --diff-filter=ACM)
+for f in $STAGED; do
+  [ -f "$f" ] || continue
+
+  case "$f" in
+    *.keystore|*.jks|*.p12|*local.properties|*.zbox-env|.zbox-signing)
+      bad "密钥文件禁止入库：$f（.gitignore 已覆盖，检查是否被 -f 强加）"
+      continue ;;
+  esac
+
+  SZ=$(wc -c <"$f" 2>/dev/null || echo 0)
+  if [ "$SZ" -gt 52428800 ]; then
+    bad "文件超过 50MB：$f（$(($SZ / 1048576))MB），大产物走 Release 不走 Git"
+  fi
+
+  # 只扫描文本文件前 2000 行，避免把二进制当文本读
+  if file --brief --mime "$f" 2>/dev/null | grep -q 'charset=binary'; then continue; fi
+
+  # 自指豁免：这两个文件**定义**了下面的检测模式，字面量必然命中自己。
+  # 只豁免它们，不豁免其他任何文件。
+  case "$f" in
+    .githooks/pre-commit|.github/workflows/verify.yml) continue ;;
+  esac
+
+  if head -n 2000 "$f" 2>/dev/null | grep -qE '(gho_|ghp_|github_pat_|AKIA[0-9A-Z]{16}|-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----)'; then
+    bad "疑似密钥/令牌：$f（提交前用 git diff --cached 确认）"
+  fi
+done
+
+# ---------- 3. 冲突标记 ----------
+for f in $(git diff --cached --name-only --diff-filter=ACM | head -100); do
+  [ -f "$f" ] || continue
+  file --brief --mime "$f" 2>/dev/null | grep -q 'charset=binary' && continue
+  if grep -qE '^(<<<<<<< |>>>>>>> )' "$f" 2>/dev/null; then
+    bad "未解决的冲突标记：$f"
+  fi
+done
+
+# ---------- 4. 单测（仅在改动触及 zbox 时跑）----------
+if printf '%s\n' "$STAGED" | grep -qE '^zbox/'; then
+  if command -v javac >/dev/null 2>&1; then
+    if OUT=$(sh zbox/test/run-tests.sh 2>&1); then
+      say "✓ 单测 $(printf '%s' "$OUT" | grep -oE 'PASS=[0-9]+ FAIL=[0-9]+' | tail -1)"
+    else
+      bad "单测未通过："
+      printf '%s\n' "$OUT" | grep -E 'FAIL|错误|error' | head -20 >&2
+    fi
+  else
+    say "· 跳过单测（本机无 javac，CI 会跑）"
+  fi
+fi
+
+if [ "$FAIL" -ne 0 ]; then
+  cat >&2 <<'EOF'
+
+提交被拦下。修复后用：
+    git add -A && git commit
+确需绕过（仅紧急情况，且应在 PR 里说明原因）：
+    git commit --no-verify
+EOF
+  exit 1
+fi
+
+exit 0

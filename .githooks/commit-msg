@@ -1,0 +1,68 @@
+#!/bin/sh
+# 提交信息门禁：强制 Conventional Commits。
+#
+# 为什么放在仓库里而不是 .git/hooks：.git/hooks 不入库，换台机器/重装就没了。
+# 启用方式（每个 clone 执行一次）：
+#     sh .githooks/install.sh
+#
+# 格式：<type>(<scope>)!: <subject>
+#   type   必填，见下方 TYPE 列表
+#   scope  选填，小写字母/数字/连字符
+#   !      选填，表示 BREAKING CHANGE
+#   subject 必填，中文或英文，句尾不加句号
+#
+# 豁免：merge / revert / fixup! / squash! 开头的信息
+
+MSG_FILE=$1
+SUBJECT=$(head -n 1 "$MSG_FILE" | sed 's/[[:space:]]*$//')
+
+# 空信息交给 Git 自己拦（commit -m "" 会先报 empty message）
+[ -z "$SUBJECT" ] && exit 0
+
+# 自动生成的提交放行
+case "$SUBJECT" in
+  Merge\ *|Revert\ *|fixup!\ *|squash!\ *|amend!\ *) exit 0 ;;
+esac
+
+TYPE_RE='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|security|revert)(\([a-z0-9-]+\))?!?: .+'
+
+if ! printf '%s' "$SUBJECT" | grep -qE "$TYPE_RE"; then
+  cat >&2 <<'EOF'
+✗ 提交信息不符合 Conventional Commits
+
+  <type>(<scope>)!: <subject>
+
+  type:   feat fix docs style refactor perf test build ci chore security revert
+  scope:  选填，小写和连字符，如 (zboot) (shell) (build)
+  !:      有破坏性变更时加，并在正文写 BREAKING CHANGE:
+
+  例：fix(zboot): 回收老设备残留 bridge
+      feat(shell)!: 移除 bridge 加载路径
+      docs: 同步端口说明
+
+EOF
+  echo "  你的信息：$SUBJECT" >&2
+  exit 1
+fi
+
+# subject 首字母大写会破坏排序与可读性，但中文没有大小写问题，只对英文提示
+SUBJ_BODY=$(printf '%s' "$SUBJECT" | sed -E 's/^[a-z]+(\([a-z0-9-]+\))?!?: //')
+if printf '%s' "$SUBJ_BODY" | grep -qE '^[A-Z][a-z]'; then
+  echo "✗ subject 首字母不要大写：$SUBJECT" >&2
+  exit 1
+fi
+
+# subject 结尾不要句号
+if printf '%s' "$SUBJECT" | grep -qE '\.$'; then
+  echo "✗ subject 结尾不要加句号：$SUBJECT" >&2
+  exit 1
+fi
+
+# subject 过长
+LEN=$(printf '%s' "$SUBJECT" | wc -m)
+if [ "$LEN" -gt 72 ]; then
+  echo "✗ subject 过长（${LEN} 字符 > 72），细节写进正文：$SUBJECT" >&2
+  exit 1
+fi
+
+exit 0
