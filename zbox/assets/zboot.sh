@@ -29,17 +29,40 @@ install_layer() {  # install_layer <ver文件> <tar文件> <标记前缀>
   VFILE=$WS/$1
   TARBALL=$WS/$2
   INSTALLED=$R/opt/.$1
+  # 该层是否已经装上（以关键文件为准，和下面 NEED 的首个判据同源）
+  PRESENT=0
+  if [ "$2" = "layer2.tar.gz" ] && [ -f $R/opt/zbox/runtime/zcode.cjs ]; then PRESENT=1; fi
+  if [ "$2" = "layer3.tar.gz" ] && [ -f $R/opt/zserver/bin/zserver.sh ]; then PRESENT=1; fi
   NEED=0
-  if [ "$2" = "layer2.tar.gz" ] && [ ! -f $R/opt/zbox/runtime/zcode.cjs ]; then NEED=1; fi
-  if [ "$2" = "layer3.tar.gz" ] && [ ! -f $R/opt/zserver/bin/zserver.sh ]; then NEED=1; fi
+  if [ "$PRESENT" = "0" ]; then NEED=1; fi
   if [ -f "$VFILE" ] && { [ ! -f "$INSTALLED" ] || ! cmp -s "$VFILE" "$INSTALLED"; }; then
     NEED=1; echo "${3}_VERSION_DRIFT"
   fi
   if [ "$NEED" = "1" ]; then
     if [ -f "$TARBALL" ]; then
       tar -xzf "$TARBALL" -C $R && cp "$VFILE" "$INSTALLED" 2>/dev/null && echo "${3}_INSTALLED"
-    else echo "${3}_NOT_FOUND"; fi
+    elif [ "$PRESENT" = "1" ]; then
+      # 工作区没有 tar，但层已经在（来自 APK 内置安装）：**保留不动**。
+      # 这是「装一个 APK 就能用」的关键分支：新 APK 带进来的层版本戳比工作区里
+      # 遗留的旧戳新，上面会判出 VERSION_DRIFT；若这里还按老逻辑报 NOT_FOUND，
+      # 轻则 Java 侧把整个启动判成失败，重则（tar 存在时）拿工作区旧包覆盖新层。
+      # 保留既有层 + 把戳对齐到工作区，避免下次启动反复判漂移。
+      cp "$VFILE" "$INSTALLED" 2>/dev/null
+      echo "${3}_KEPT_BUNDLED"
+    else
+      echo "${3}_NOT_FOUND"
+    fi
   else echo "${3}_UP_TO_DATE"; fi
+  # 版本戳每次都要可被 App 进程读取（uid 随安装而变，非 root）。
+  # 原先没人管权限：cp 出来是 0640 root:root，Java 侧 readHead 读到空串
+  # → 判据为空 → 每次启动都当「包变了」清 WebView 缓存，缓存优化形同虚设。
+  # 必须放在 NEED 判断之外：已装设备（UP_TO_DATE）不会走上面那段 cp，
+  # 光改 cp 处救不回已经落成 0640 的老文件。
+  # 用 if 而不是 `[ -f x ] && chmod`：后者在文件不存在时整条命令返回 1，
+  # 会成为 install_layer 的返回值（尽管当前调用点没检查返回值，也不该留这种坑）。
+  if [ -f "$INSTALLED" ]; then
+    chmod 644 "$INSTALLED" 2>/dev/null || true
+  fi
 }
 
 # ---------- 1. 伪文件系统 ----------

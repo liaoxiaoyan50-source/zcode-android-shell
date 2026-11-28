@@ -81,8 +81,32 @@ EOF
   mkdir -p /srvstage/opt
   mv /srvstage/server /srvstage/opt/zserver
   cd /srvstage
-  tar -czf /src/ZCode-main/layer3.tar.gz opt/zserver
+  # 瘦身（理由同 repack-layer23.sh 第 3 步）：sourcemap 与 win32/darwin 预编译
+  # 手机端一律用不到，是 57MB→26MB / 275MB→121MB 的主要构成。
+  #
+  # 引号必须用双引号：本段整体位于外层 `sh -c "..."` 的单引号内，内层再写单引号
+  # 会被宿主机 shell 剥掉（与第 60 行 ARGS_JSON 是同一个坑）。实测被剥掉后
+  # `--exclude=opt/.../*.map` 会先做路径名展开，能否正确排除取决于 cwd 下 glob
+  # 是否命中 —— 靠巧合成立。双引号在外层单引号内是字面量，能原样传给内层 tar。
+  tar -czf /src/ZCode-main/layer3.tar.gz \
+    --exclude="*.map" \
+    --exclude="opt/zserver/node_modules/node-pty/prebuilds/win32-*" \
+    --exclude="opt/zserver/node_modules/node-pty/prebuilds/darwin-*" \
+    --exclude="*.pdb" \
+    opt/zserver
   ls -lh /src/ZCode-main/layer3.tar.gz
+  # 清单可读性前置 + 反向断言 + 正向断言（与 repack-layer23.sh 保持对称）。
+  # 正向断言 grep -q 天然不会假绿（读不到就失败），但反向断言必须先证明能列清单。
+  L3LIST=$(tar -tzf /src/ZCode-main/layer3.tar.gz 2>/dev/null | wc -l)
+  [ "${L3LIST:-0}" -ge 100 ] || { echo "FAIL: 读不出 layer3 清单（条目=$L3LIST）"; exit 1; }
+  for pat in "\.map$" "node-pty/prebuilds/win32" "node-pty/prebuilds/darwin" "\.pdb$"; do
+    n=$(tar -tzf /src/ZCode-main/layer3.tar.gz | grep -cE "$pat" || true)
+    [ "${n:-0}" = "0" ] || { echo "FAIL: 仍含应排除项 $pat（$n 个）"; exit 1; }
+  done
+  for need in node-pty/prebuilds/linux-arm64/pty.node web/index.html dist/entry-http.js; do
+    tar -tzf /src/ZCode-main/layer3.tar.gz | grep -q "$need" \
+      || { echo "FAIL: layer3 缺少必需项 $need（瘦身删过头）"; exit 1; }
+  done
   echo "=== ASSEMBLE_DONE ==="
 '
 echo "=== HOST_DONE ==="

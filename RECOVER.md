@@ -18,16 +18,24 @@ chroot Ubuntu (filesDir/rootfs)
    └── /opt/zbox      Node + zcode.cjs (agent)，由 server 以 stdio 拉起
 ```
 
-**三层结构**（都在 APK 的 assets 或内部存储，不入 git）：
+**三层结构**（三层都在 APK 的 assets 里，不入 git）：
 
 | 层 | 内容 | 大小 | 来源 |
 |---|---|---|---|
 | layer1 | Ubuntu 24.04.5 arm64 base rootfs | 121MB | Ubuntu 官方 + 补装 git/curl |
 | layer2 | `/opt/zbox`：Node 24 + zcode.cjs + 内置插件 | 89MB | ZCode 官方 deb |
-| layer3 | `/opt/zserver`：官方 server dist + web dist + 依赖 | 57MB | 本地 `pnpm build` |
+| layer3 | `/opt/zserver`：官方 server dist + web dist + 依赖 | 57MB（瘦身后 26MB；解压 275MB→121MB） | 本地 `pnpm build` |
 
-`layer1` 打进 APK；`layer2`/`layer3` 放在内部存储 `/storage/emulated/0/Zcode/`，
-首次启动由 `zboot.sh` 按版本戳解压安装（见 `assets/zboot.sh` 的 `install_layer`）。
+> **装一个 APK 就能用**（2026-11-28 起的形态）。三层都由 CI 从 Release
+> `runtime-layers` 拉取后打进 APK，首次启动由 `MainActivity.installBundledLayers()`
+> 从 assets 解压进 rootfs，版本戳写到 `rootfs/opt/.layerN.ver`。
+> 装完直接打开即可，不再需要手工往 `/storage/emulated/0/Zcode/` 拷任何文件。
+> 总包约 246MB（121+94+26）。
+>
+> 老形态（APK 只含 layer1，layer2/3 外置在工作区）仍被支持：APK 里没有内置层时，
+> 会自动回落到 `zboot.sh` 从工作区取值（见 `install_layer`）。但不要两种混用——
+> 内置层装成功后，Java 会清掉工作区里同名的旧 tar 与版本戳，
+> 否则 `zboot.sh` 会拿旧包把新层覆盖回去。
 
 ---
 
@@ -53,8 +61,11 @@ chroot Ubuntu (filesDir/rootfs)
 
 **操作**：仓库页 → **Actions** → 左侧 `Build ZBox APK` → 右上 **Run workflow** → Run
 
-约 3-5 分钟完成，产物自动发到 **Releases → `apk-latest`** 的附件
-（`zbox-debug.apk`，约 126MB，含 layer1 rootfs）。
+约 6-10 分钟完成（要拉 121+94+26MB 三个层），产物自动发到 **Releases → `apk-latest`**
+的附件（`zbox-debug.apk`，约 246MB）。
+
+**下载后直接安装、直接打开就能用**——三层都在 APK 里，首次启动会自动解压安装，
+不需要再往手机里拷任何文件。
 
 下载直链：
 ```
@@ -64,13 +75,18 @@ https://github.com/<you>/zcode-android-shell/releases/download/apk-latest/zbox-d
 **工作流做了什么**：
 1. 装 JDK 17 + Google 官方 cmdline-tools 的 build-tools 34（apt 的 29 没有 d8）
 2. 从 Release `layer1-runtime` 拉 121MB rootfs
-3. 跑 20 项单元测试（失败即中止）
-4. `aapt2 link`（含 assets）→ `javac` → `d8` → `zipalign` → `apksigner`
-5. 校验 `targetSdk=28` 且 assets 里确有 layer1/zboot.sh
-6. 发布到 Release 附件
+3. 从 Release `runtime-layers` 拉 layer2（94MB）+ layer3（26MB）+ 两个版本戳
+4. 跑 32 项单元测试（失败即中止）
+5. `aapt2 link`（含 assets，`-0 .tar.gz` 保证 layer 不压缩）→ `javac` → `d8` → `zipalign` → `apksigner`
+6. 校验 `targetSdk=28`、assets 含三个 layer + 版本戳、总量 ≥240MB（防打包不全）
+7. 发布到 Release 附件
 
 > 为什么发 Release 而不是 Actions Artifact：Artifact 免费配额只有 500MB，
 > 打满后报 `Artifact storage quota has been hit`；Release 附件不计该配额。
+
+> 为什么 layer 走 Release 而不是入库：三个层都超过 GitHub 单文件 100MB 限制
+> （121/94/58MB），无法 commit。Release 附件上限 2GB，私有仓库同样私有。
+> 重新发布层：`sh .zbox-build/publish-layers.sh`（会自动瘦身并校验）。
 
 ### 签名 Secrets（本仓库已配置）
 
@@ -96,35 +112,42 @@ base64 -w0 zbox.keystore              # Linux，复制输出
 
 ---
 
-## 3. 只想要 APK（本地构建，layer 已发布在 Release）
+## 3. 只想要 APK（本地构建）
 
-`layer1` 在本仓库的 **Releases → `layer1-runtime`** 附件里。
-`layer2`/`layer3` 若也在 Release 里，直接下载放到设备即可。
+三层都在 Release 里：`layer1-runtime` 存 layer1，`runtime-layers` 存 layer2/layer3。
 
 ```sh
 git clone https://github.com/<you>/zcode-android-shell
 cd zcode-android-shell
 
-# 取 layer1（121MB）
+# 取三个层到 assets（这样打出来的 APK 才是一装就用）
 gh release download layer1-runtime --pattern 'layer1.tar.gz' --dir zbox/assets/
+gh release download runtime-layers --pattern '*.tar.gz'      --dir zbox/assets/
+gh release download runtime-layers --pattern '*.ver'         --dir zbox/assets/
 
 # 构建
-sh zbox/build.sh          # 或让 CI 构建：push 后到 Actions → Artifacts 下载
-```
+sh zbox/build.sh
 
-**在设备上装层与安装**：
-
-```sh
-# layer2/layer3 放到内部存储（zboot.sh 从这里取）
-su -c 'cp layer2.tar.gz layer3.tar.gz /storage/emulated/0/Zcode/'
-su -c 'date +%Y%m%d%H%M%S > /storage/emulated/0/Zcode/layer2.ver'
-su -c 'date +%Y%m%d%H%M%S > /storage/emulated/0/Zcode/layer3.ver'
-
-# 装 APK（先拷到 /data/local/tmp，pm 读不了 FUSE 路径）
-adb push zbox-debug.apk /data/local/tmp/
+# 装（先拷到 /data/local/tmp，pm 读不了 FUSE 路径）
+adb push zbox/zbox-debug.apk /data/local/tmp/
 adb shell pm install -r /data/local/tmp/zbox-debug.apk
 adb shell am start -n com.zbox.shell/.MainActivity
 ```
+
+**装完直接能用**，不需要再往 `/storage/emulated/0/Zcode/` 放任何东西。
+
+### 3.1 只想单独换某个层（不重打 APK）
+
+外置兜底形态仍支持——把层放到工作区即可，`zboot.sh` 会按版本戳重装：
+
+```sh
+su -c 'cp layer3.tar.gz /storage/emulated/0/Zcode/'
+su -c 'date +%Y%m%d%H%M%S > /storage/emulated/0/Zcode/layer3.ver'
+```
+
+> 注意：如果用的是**内置三层的新 APK**，Java 侧在启动时会优先用内置层，
+> 并在装好后清掉工作区里同名的 tar/戳。想长期用外置层，请用不含内置层的旧 APK；
+> 两者不要混用，否则每次启动都以内置层为准。
 
 ---
 
@@ -250,7 +273,24 @@ cp node_modules/@lydell/node-pty-linux-arm64/prebuilds/linux-arm64/pty.node \
    node_modules/node-pty/prebuilds/linux-arm64/
 
 # 6) 启动脚本见下节「必须的运行时补丁」
-cd ../.. && tar -czf ../layer3.tar.gz opt
+#
+# 7) 打包（含瘦身，与 .zbox-build/repack-layer23.sh 保持一致）
+#    排除的两类文件手机端用不到，是解压 275MB → 121MB 的主要构成：
+#      *.map                 —— sourcemap，全层 2229 个（2197 在 web/assets，
+#                               另 32 个散在 node_modules）。entry-http.js 里
+#                               只有 MIME 映射表引用它，没有代码主动加载。
+#                               必须全层排除：只写 web/assets 与 dist 两条会残留 32 个。
+#      win32-*/darwin-* 预编译 —— node-pty 按 prebuilds/${platform}-${arch} 取模块，
+#                               Android 只命中 linux-arm64；win32 目录还带 10 个 .pdb
+cd .. && tar -czf ../layer3.tar.gz \
+  --exclude='*.map' \
+  --exclude='opt/zserver/node_modules/node-pty/prebuilds/win32-*' \
+  --exclude='opt/zserver/node_modules/node-pty/prebuilds/darwin-*' \
+  --exclude='*.pdb' \
+  opt
+# 打完务必确认 linux-arm64 原生模块还在（删掉它终端会 forkpty failed）：
+tar -tzf ../layer3.tar.gz | grep -q 'node-pty/prebuilds/linux-arm64/pty.node' \
+  || echo "FAIL: 瘦身删过头，缺 linux-arm64 原生模块"
 ```
 
 ---
@@ -340,6 +380,7 @@ export ZCODE_AGENT_SERVER_ARGS_JSON='["/opt/zbox/runtime/zcode.cjs","app-server"
 |---|---|---|
 | chroot 起来 | 看 `filesDir/boot.log` | 末行 `BOOT_SCRIPT_DONE` |
 | 层都装上 | boot.log 里 | `L2_UP_TO_DATE` / `L3_UP_TO_DATE` |
+| 缓存策略 | 看原生状态页日志 + `adb shell run-as` 不行时用 su 看缓存目录 | 首次 `缓存已清（判据变更…）`，再次启动 `沿用 WebView 缓存（layer3 未变）` |
 | 工作区挂载 | boot.log + UI 选文件夹 | `WS_MOUNTED_MEDIA` + `WS_NS_ALREADY`，能列出手机文件夹 |
 | server 就绪 | `curl 127.0.0.1:3030/api/server-info` | `serverId":"local"`、`version":"4.0.0"` |
 | 会话能建 | UI 发一句话 | 有回复（不是 `remote-project-required`） |
@@ -378,6 +419,13 @@ python3 cdp.py eval 'JSON.stringify(innerWidth)'   # 执行 JS
 
 - **root 专属**：需要 KernelSU/Magisk 提供 `su`，无法在无 root 设备运行
 - **签名不可变**：换 keystore 后无法覆盖安装，必须先卸载（会丢应用数据）
-- **内存**：zserver + agent + WebView 同时跑约占 1.5-2GB，低内存设备会卡
+- **内存**：zserver + agent + WebView 同时跑约占 1.5-2GB，低内存设备会卡。
+  实测反向教训：在设备上再起一个 zserver 副本（哪怕只多 ~200MB）
+  就能触发 lowmemorykiller 直接杀掉 App。**不要在设备上并行跑第二份 zserver**，
+  要验证 layer 内容请用 3131 之类别的端口 + 独立 `ZCODE_DATA_BASE_DIR`，
+  且验完立刻收掉。
 - **官方 UI 是桌面版**：窄屏适配靠上述 CSS 补丁，深层面板仍非移动端设计
 - **WebView 调试开关**：正式发布应改成 `if (BuildConfig.DEBUG)` 包裹
+- **缓存判据依赖 layer3 版本戳**：如果你手工改 `web/` 下的资源又保留了旧 mtime
+  （例如用 `cp -p` / `tar --touch` 覆盖），判据不变就不会清缓存，
+  表现为「改了资源但界面没变」。此时重装 layer3 或改一下 index.html 的 mtime 即可。

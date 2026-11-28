@@ -1,6 +1,7 @@
 package com.zbox.shell;
 
 import android.app.Activity;
+import android.content.res.AssetFileDescriptor;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.os.Bundle;
@@ -40,6 +41,8 @@ public class MainActivity extends Activity {
     String WORKSPACE_SRC = "/storage/emulated/0/Zcode";
     /** 单个 su 脚本的执行上限，超时即销毁进程 */
     static final long SU_TIMEOUT_MS = 300_000L;
+    /** WebView 缓存失效判据的持久化键（见 applyCachePolicy） */
+    static final String KEY_CACHE_STAMP = "cache_stamp";
 
     File filesDir, rootfsDir;
     FrameLayout root;
@@ -128,6 +131,17 @@ public class MainActivity extends Activity {
         return bo.toByteArray();
     }
 
+    /**
+     * 把 assets 里的文件写到 out。
+     *
+     * 这里**故意保持流式**，不用 openFd + transferTo 零拷贝：
+     *   - 实测本机读 126MB 只要 193ms（658MB/s），零拷贝省下的时间在噪声里；
+     *   - AssetFileDescriptor 与 FileInputStream 共享同一个 fd，两者都关会
+     *     二次 close，可能让「已经复制成功」的调用在收尾时抛异常；
+     *   - 真正的浪费不在这里（必须写 126MB），而在 assetSize() 为了取长度
+     *     也把 126MB 读一遍 —— 那个已经用 openFd().getLength() 修掉了。
+     * 结论：收益不足以抵消风险，保持最朴素、最不容易错的写法。
+     */
     void copyAsset(String name, File out) throws Exception {
         try (InputStream in = getAssets().open(name); OutputStream fo = new FileOutputStream(out)) {
             byte[] buf = new byte[1 << 16];
@@ -208,6 +222,15 @@ public class MainActivity extends Activity {
                 else log("Layer1 完成（临时包删除失败：" + t1 + "）");
             } else log("Layer1 已就绪");
 
+            // 1.5) Layer2/Layer3：优先从 APK 自带 assets 安装（一装就用）
+            // 原先这两层外置在 /storage/emulated/0/Zcode/，只装 APK 必然
+            // L2_NOT_FOUND 失败。现在把「APK 里有没有这个层」作为第一判据：
+            //   - 有 → 拷到 filesDir 再以 root 解压到 rootfs，并把版本戳写进
+            //          $R/opt/.layerN.ver（与 zboot.sh 读的是同一个文件名）
+            //   - 没有（比如老的分发包）→ 保持原行为，回落到工作区取
+            // 判据用版本戳比对，所以换新 APK 时层会跟着重装，不会「装一次永不更新」。
+            installBundledLayers();
+
             // 2) boot: 挂载 + Layer2/Layer3（缺则从工作区取）+ 拉起 zserver
             log("挂载 + 启动官方 server…");
             // 引导脚本从 assets 读取，不再拼接 Java 字符串：
@@ -222,13 +245,24 @@ public class MainActivity extends Activity {
                 w.write(r2);
             } catch (Exception e) { log("warn: boot.log 写入失败 " + e); }
             if (!r2.contains("BOOT_SCRIPT_DONE")) { fail("boot 失败\n" + r2); return; }
-            if (r2.contains("L2_NOT_FOUND")) { fail("缺少 layer2.tar.gz（放到 " + WORKSPACE_SRC + "）"); return; }
-            if (r2.contains("L2_INSTALLED")) log("Layer2 安装完成");
-            if (r2.contains("L3_INSTALLED")) log("Layer3（官方 server+UI）安装完成");
+            if (r2.contains("L2_NOT_FOUND")) {
+                // 新形态下正常不该走到这里：APK 自带 layer2，Java 侧已装。
+                // 真走到这里说明「APK 没内置 且 工作区也没有」——
+                // 老的分发包才会这样，提示保留但补上新形态的说明。
+                fail("缺少 layer2（Node + agent）\n"
+                        + "本 APK 未内置该层，需把 layer2.tar.gz 放到 " + WORKSPACE_SRC
+                        + " 后重开 App；\n或改装带内置层的完整版 APK");
+                return;
+            }
+            if (r2.contains("L2_INSTALLED")) log("Layer2 安装完成（工作区来源）");
+            if (r2.contains("L2_KEPT_BUNDLED")) log("Layer2 沿用 APK 内置版本");
+            if (r2.contains("L3_INSTALLED")) log("Layer3（官方 server+UI）安装完成（工作区来源）");
+            if (r2.contains("L3_KEPT_BUNDLED")) log("Layer3 沿用 APK 内置版本");
             // 没有官方 server 层就直接失败：兜底 UI 已移除，再等等也只是空等 60s
             if (r2.contains("NO_ZSERVER")) {
-                fail("缺少 layer3（官方 server + web UI）\n把 layer3.tar.gz 放到 "
-                        + WORKSPACE_SRC + " 后重开 App");
+                fail("缺少 layer3（官方 server + web UI）\n"
+                        + "本 APK 未内置该层，需把 layer3.tar.gz 放到 " + WORKSPACE_SRC
+                        + " 后重开 App；\n或改装带内置层的完整版 APK");
                 return;
             }
             // 工作区挂载结果（原先静默，导致「选择文件夹」无子目录却查不到原因）
@@ -267,6 +301,148 @@ public class MainActivity extends Activity {
         }
     }
 
+    /**
+     * 安装 APK 自带的 layer2/layer3（实现「装一个 APK 就能用」）。
+     *
+     * 为什么由 Java 做而不是塞进 zboot.sh：
+     *   zboot.sh 从工作区（/storage/emulated/0/Zcode/）取层，那是外置分发的形态。
+     *   这里改成「APK 里有就从 APK 装」——先拷到 filesDir（root 可读、非 FUSE），
+     *   再以 root 解压进 rootfs，最后把版本戳写到 $R/opt/.layerN.ver，
+     *   正好是 zboot.sh 的 install_layer() 判断版本漂移时读的同一个文件。
+     *
+     * **为什么装完还要清掉工作区的同层文件**：
+     *   zboot.sh 的 install_layer 只要发现「工作区戳 ≠ 已装戳」就判 VERSION_DRIFT，
+     *   并在工作区有 tar 时用**工作区的旧包覆盖**。新 APK 内置的层通常比工作区遗留的
+     *   旧包新，于是每次启动都会被旧包盖回去——装的是新版，跑的却是老版。
+     *   实测：工作区留旧 layer3.tar.gz + 旧戳时，即使已装新戳，也会走「用旧 tar 覆盖」分支。
+     *   所以内置安装成功后把工作区的 tar 与戳一并清掉，让 APK 成为唯一来源。
+     *   （文件在 /storage/emulated/0 下，属主是 media_rw；root 删得掉，失败也不致命。）
+     *
+     * 幂等：版本戳一致就跳过。所以换新 APK（带新戳）会自动重装层。
+     * 失败不致命：只记日志，交给 zboot.sh 回落到工作区，行为与改动前一致。
+     */
+    void installBundledLayers() {
+        installBundledLayer("layer2");
+        installBundledLayer("layer3");
+    }
+
+    /** 安装单个层：installBundledLayer("layer2") 处理 layer2.tar.gz + layer2.ver */
+    void installBundledLayer(String name) {
+        final String tarName = name + ".tar.gz";
+        final String verName = name + ".ver";
+        try {
+            // APK 里没有这个层：老分发方式，交给 zboot 从工作区取
+            String bundledVer = readAsset(verName).trim();
+            if (bundledVer.isEmpty()) {
+                log(name + "：APK 未内置，沿用工作区");
+                return;
+            }
+            File installedVer = new File(rootfsDir, "opt/." + verName);
+            String current = ZBoxUtil.readHead(installedVer, 64);
+            if (bundledVer.equals(current)) {
+                log(name + "：已是当前版本（" + bundledVer + "）");
+                removeWorkspaceLayer(tarName, verName);
+                return;
+            }
+            long need = assetSize(tarName);
+            long free = filesDir.getUsableSpace();
+            log(name + "：需要 " + (need / 1024 / 1024) + "MB，可用 " + (free / 1024 / 1024) + "MB");
+            // 需要同时容纳：临时 tar + 解压后的内容。留 20% 余量。
+            if (need > 0 && free < need * 24 / 10) {
+                fail(name + " 安装空间不足：需约 " + (need * 24 / 10 / 1024 / 1024)
+                        + "MB，当前可用 " + (free / 1024 / 1024) + "MB");
+                return;
+            }
+            File tmp = new File(filesDir, tarName);
+            log("解压 " + name + "（约 " + (need / 1024 / 1024) + "MB，请稍候）…");
+            copyAsset(tarName, tmp);
+            // 解压脚本与 zextract1.sh 同形：%R%/%F% 由 writeScript 替换
+            String body = "#!/system/bin/sh\n"
+                    + "mkdir -p %R% && tar -xzf %F%/" + tarName + " -C %R% && echo EXTRACT_OK\n";
+            String path = writeScript("zex_" + name + ".sh", body);
+            String r = su(path);
+            if (!r.contains("EXTRACT_OK")) {
+                fail(name + " 解压失败\n" + r);
+                if (!tmp.delete()) log("warn: 临时包删除失败 " + tmp);
+                return;
+            }
+            if (!tmp.delete()) log("warn: 临时包删除失败 " + tmp);
+            // 版本戳落到 zboot.sh 读的那个位置，并保证 App 进程之后也能读到
+            // （applyCachePolicy 靠它判断要不要清 WebView 缓存）。
+            writeVersionStamp(installedVer, bundledVer);
+            log(name + " 安装完成（" + bundledVer + "）");
+            removeWorkspaceLayer(tarName, verName);
+        } catch (Exception e) {
+            // 不致命：zboot.sh 会从工作区再试一次
+            log("warn: " + name + " 内置安装失败，交由工作区兜底：" + e);
+        }
+    }
+
+    /**
+     * 删掉工作区里同层的 tar 与版本戳，避免 zboot.sh 拿旧包覆盖刚装好的新层。
+     *
+     * 只在「APK 内置层已装好」后调用。失败只记日志——删不掉最坏是被旧包覆盖，
+     * 与不删的现状等价，不该因此中断启动。
+     */
+    void removeWorkspaceLayer(String tarName, String verName) {
+        File ws = new File(WORKSPACE_SRC);
+        for (String n : new String[]{tarName, verName}) {
+            File f = new File(ws, n);
+            if (!f.exists()) continue;
+            if (f.delete()) log("已清理工作区旧 " + n + "（改用 APK 内置层）");
+            else log("warn: 无法删除工作区 " + f + "（若启动用的是旧层，请手动删除）");
+        }
+    }
+
+    /**
+     * 写版本戳并修权限。
+     *
+     * 写成 644 而不是默认的 600/640：App 进程（非 root，uid 随安装而变）
+     * 要读它做缓存判据。老设备上这个文件曾被 root 侧 cp 成 0640，
+     * 导致 Java 侧永远读到空串、缓存优化完全失效——这里不留同一个坑。
+     */
+    void writeVersionStamp(File out, String ver) throws Exception {
+        File dir = out.getParentFile();
+        if (dir != null && !dir.isDirectory() && !dir.mkdirs()) {
+            throw new java.io.IOException("无法创建目录 " + dir);
+        }
+        try (FileOutputStream fo = new FileOutputStream(out)) {
+            fo.write((ver + "\n").getBytes(StandardCharsets.UTF_8));
+        }
+        if (!out.setReadable(true, false)) log("warn: setReadable 失败 " + out);
+    }
+
+    /**
+     * 按「包是否变过」决定是否清 WebView 缓存。
+     *
+     * 判据写进 SharedPreferences，所以判据本身必须能反映换包：
+     *   - index.html 长度/mtime：主判据。官方 web 产物是内容哈希命名的
+     *     （index-<hash>.js），bundle 一变文件名就变，index.html 必然跟着变；
+     *     手工改窄屏 CSS 这类也只动这里。
+     *   - layer3 版本戳：附加信号，能多捕捉「重装层但 index.html 恰好没变」。
+     *     它由 root 侧生成，权限可能不是 App 可读（老设备是 0640 root:root），
+     *     所以**读不到不算判据失效**——只靠 index.html 判据仍然成立。
+     * 只有 index.html 也读不到（目录没挂、层没装）才保守清缓存：
+     * 宁可多下一次，也不要让页面拿到和当前 bundle 不匹配的旧缓存。
+     */
+    void applyCachePolicy() {
+        File verFile = new File(rootfsDir, "opt/.layer3.ver");
+        File indexHtml = new File(rootfsDir, "opt/zserver/web/index.html");
+        String ver = ZBoxUtil.readHead(verFile, 64);
+        long len = indexHtml.isFile() ? indexHtml.length() : 0;
+        long mtime = indexHtml.isFile() ? indexHtml.lastModified() : 0;
+        String stamp = ZBoxUtil.cacheStamp(ver, len, mtime);
+        boolean unknown = (len == 0);
+        String saved = getPreferences(MODE_PRIVATE).getString(KEY_CACHE_STAMP, "");
+        if (unknown || !stamp.equals(saved)) {
+            web.clearCache(true);
+            getPreferences(MODE_PRIVATE).edit().putString(KEY_CACHE_STAMP, stamp).apply();
+            log("缓存已清（判据变更：" + (unknown ? "web 资源不可读" : stamp) + "）");
+        } else {
+            log("沿用 WebView 缓存（layer3 未变）" + (ver.isEmpty() ? "（版本戳不可读，按 index.html 判定）" : ""));
+        }
+    }
+
     void openWeb() {
         web = new WebView(this);
         // 打开 WebView 远程调试：之后可用 chrome://inspect（USB/端口转发）或
@@ -274,10 +450,12 @@ public class MainActivity extends Activity {
         // 这是排查窄屏布局唯一可靠的手段——4.0.0 的 class 经过压缩，靠读 bundle
         // 反推选择器命中率极低。仅 debug 构建开启；正式发布应移除此行。
         WebView.setWebContentsDebuggingEnabled(true);
-        // 官方 web bundle 的 JS 响应头是 immutable（强缓存一年）。
-        // 我们给资源打过补丁后必须让 WebView 重新下载，否则旧文件会被一直复用。
-        // 这里在每次加载前清缓存；index.html 本身是 no-cache，清一次即可拿到最新 JS。
-        web.clearCache(true);
+        // 缓存策略：只在「包变了」时清，不再每次启动无条件清。
+        // 原先每次 openWeb 都 clearCache(true)，把 HTTP 缓存（实测 11MB / 218 条）
+        // 与 V8 Code Cache（实测 8.6MB，按 JS 逐个缓存编译产物）一起丢掉，
+        // 于是每次冷启动都要重新下载并重新编译 7.4MB 主 bundle。
+        // 判据见 ZBoxUtil.cacheStamp：layer3 版本戳 + index.html 长度/mtime。
+        applyCachePolicy();
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
@@ -413,13 +591,25 @@ public class MainActivity extends Activity {
 
     /** 退出壳时回收 agent 子进程（zserver 保留：热启动快，agent 按需重生）。
      *  审查实证：App 退出后 zserver+3 个 agent（约 514MB RSS）常驻不回收，
-     *  是内存耗尽事故的存量构成。 */
+     *  是内存耗尽事故的存量构成。
+     *
+     *  注意不能在主线程等：原先在这里同步 exec + waitFor，su 冷启动 + pkill
+     *  实测要几百毫秒，退到桌面时就是一次可见的卡顿（严重时 ANR）。
+     *  这里丢到后台线程，不等结果、也不往已销毁的 UI 写日志。 */
     @Override protected void onDestroy() {
         try {
             if (rootfsDir.exists()) {
-                Process p = Runtime.getRuntime().exec(
-                        new String[]{"su", "-c", "pkill -f 'zcode.cjs app-server' 2>/dev/null"});
-                p.waitFor();
+                Thread t = new Thread(() -> {
+                    try {
+                        Process p = Runtime.getRuntime().exec(
+                                new String[]{"su", "-c", "pkill -f 'zcode.cjs app-server' 2>/dev/null"});
+                        p.waitFor();
+                    } catch (Exception e) {
+                        Log.w(TAG, "回收 agent 失败：" + e);
+                    }
+                }, "zbox-kill-agent");
+                t.setDaemon(true);
+                t.start();
             }
         } catch (Exception ignored) {}
         if (web != null) web.destroy();
@@ -441,10 +631,22 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** 读取 assets 中某文件大小（用于复制前估算空间），失败返回 -1。
-     *  注意：不能用 InputStream.available()，它只返回「可无阻塞读取的字节数」，
-     *  对压缩流往往远小于真实大小，会导致空间校验形同虚设。 */
+    /**
+     * 读取 assets 中某文件大小（用于复制前估算空间），失败返回 -1。
+     *
+     * 必须用 openFd().getLength()：原实现用 read() 循环把 126MB 整个读一遍
+     * 只为了得到一个长度（实测本机 193ms，且白白吃掉一段内存带宽）。
+     * 压缩资产拿不到 FD 时才退回流式计数——那种情况下长度确实只能靠读。
+     * 注意：不能用 InputStream.available()，它只返回「可无阻塞读取的字节数」，
+     * 对压缩流往往远小于真实大小，会让空间校验形同虚设。
+     */
     long assetSize(String name) {
+        try (AssetFileDescriptor afd = getAssets().openFd(name)) {
+            long len = afd.getLength();
+            if (len > 0) return len;
+        } catch (Exception ignored) {
+            // 压缩资产：没有 FD，下面退回流式计数
+        }
         try (InputStream in = getAssets().open(name)) {
             long total = 0;
             byte[] buf = new byte[1 << 16];

@@ -10,6 +10,7 @@ import java.util.Map;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -87,6 +88,49 @@ public class ZBoxUtilTest {
         Files.write(f.toPath(), sb.toString().getBytes(StandardCharsets.UTF_8));
         String got = ZBoxUtil.readTail(f, 31); // 故意不落在字符边界
         assertTrue("不应抛异常且返回非空", got.length() > 0);
+    }
+
+    // ---------- readHead ----------
+
+    @Test
+    public void readHead_trimsAndBoundsLength() throws Exception {
+        File f = File.createTempFile("zbox", ".ver");
+        f.deleteOnExit();
+        Files.write(f.toPath(), "20261128062319\n".getBytes(StandardCharsets.UTF_8));
+        assertEquals("20261128062319", ZBoxUtil.readHead(f, 64));
+
+        File longFile = File.createTempFile("zbox", ".txt");
+        longFile.deleteOnExit();
+        Files.write(longFile.toPath(), "ABCDEFGHIJ".getBytes(StandardCharsets.UTF_8));
+        assertEquals("ABCD", ZBoxUtil.readHead(longFile, 4));
+    }
+
+    @Test
+    public void readHead_emptyMissingAndInvalidArgs() throws Exception {
+        File empty = File.createTempFile("zbox", ".empty");
+        empty.deleteOnExit();
+        assertEquals("", ZBoxUtil.readHead(empty, 64));
+        assertEquals("", ZBoxUtil.readHead(new File("/nope/x.ver"), 64));
+        assertEquals("", ZBoxUtil.readHead(null, 64));
+        assertEquals("", ZBoxUtil.readHead(empty, 0));
+    }
+
+    // ---------- cacheStamp ----------
+
+    @Test
+    public void cacheStamp_stableForIdenticalInput() {
+        assertEquals(ZBoxUtil.cacheStamp("v1", 100, 200), ZBoxUtil.cacheStamp("v1", 100, 200));
+        // 版本戳首尾空白不该影响判据（readHead 已 trim，这里再兜一层）
+        assertEquals(ZBoxUtil.cacheStamp("v1", 100, 200), ZBoxUtil.cacheStamp(" v1 ", 100, 200));
+        assertEquals(ZBoxUtil.cacheStamp(null, 100, 200), ZBoxUtil.cacheStamp("", 100, 200));
+    }
+
+    @Test
+    public void cacheStamp_changesWhenAnyInputChanges() {
+        String base = ZBoxUtil.cacheStamp("v1", 100, 200);
+        assertNotEquals("版本戳变化必须换戳", base, ZBoxUtil.cacheStamp("v2", 100, 200));
+        assertNotEquals("长度变化必须换戳", base, ZBoxUtil.cacheStamp("v1", 101, 200));
+        assertNotEquals("mtime 变化必须换戳", base, ZBoxUtil.cacheStamp("v1", 100, 201));
     }
 
     // ---------- parseConfig ----------

@@ -67,6 +67,27 @@ public class RunTests {
         eq("缺失回退", 1, ZBoxUtil.intOr(c2, "MISSING", 1));
         eq("null map", 1, ZBoxUtil.intOr(null, "P", 1));
 
+        System.out.println("== readHead ==");
+        File vf = File.createTempFile("zbox", ".ver"); vf.deleteOnExit();
+        Files.write(vf.toPath(), "20261128062319\n".getBytes(StandardCharsets.UTF_8));
+        eq("版本戳取头并去空白", "20261128062319", ZBoxUtil.readHead(vf, 64));
+        File longFile = File.createTempFile("zbox", ".txt"); longFile.deleteOnExit();
+        Files.write(longFile.toPath(), "ABCDEFGHIJ".getBytes(StandardCharsets.UTF_8));
+        eq("超长只取前 N 字节", "ABCD", ZBoxUtil.readHead(longFile, 4));
+        eq("空文件返回空串", "", ZBoxUtil.readHead(File.createTempFile("zbox", ".empty"), 64));
+        eq("文件不存在返回空串", "", ZBoxUtil.readHead(new File("/nope/x.ver"), 64));
+        eq("null 返回空串", "", ZBoxUtil.readHead(null, 64));
+        eq("maxBytes<=0 返回空串", "", ZBoxUtil.readHead(vf, 0));
+
+        System.out.println("== cacheStamp ==");
+        String base = ZBoxUtil.cacheStamp("v1", 100, 200);
+        eq("同输入同戳", base, ZBoxUtil.cacheStamp("v1", 100, 200));
+        isTrue("版本变了戳要变", !base.equals(ZBoxUtil.cacheStamp("v2", 100, 200)));
+        isTrue("长度变了戳要变", !base.equals(ZBoxUtil.cacheStamp("v1", 101, 200)));
+        isTrue("mtime 变了戳要变", !base.equals(ZBoxUtil.cacheStamp("v1", 100, 201)));
+        eq("null 版本按空串算", ZBoxUtil.cacheStamp(null, 100, 200), ZBoxUtil.cacheStamp("", 100, 200));
+        eq("版本首尾空白被折叠", ZBoxUtil.cacheStamp(" v1 ", 100, 200), base);
+
         System.out.println("\n结果: PASS=" + pass + " FAIL=" + fail);
         if (fail > 0) System.exit(1);
     }

@@ -1,12 +1,16 @@
 #!/bin/sh
 # ZBox 分发包构建 —— 产出一个可直接安装到其他 root 手机的完整包
 #
-# 背景：APK 里只含 layer1（Ubuntu rootfs）+ 引导脚本；
-# layer2（node+zcode，90MB）和 layer3（官方 server+web，61MB）
-# 是**外置**的，由 zboot.sh 从 /storage/emulated/0/Zcode/ 读取。
-# 只发 APK 到新手机，启动会直接 L2_NOT_FOUND 失败。
+# ## 现在的分发形态（2026-11-28 起）
 #
-# 因此完整分发物 = APK + layer2.tar.gz + layer3.tar.gz + 两个 .ver 版本戳。
+# APK **自带三层**（layer1 rootfs + layer2 node/agent + layer3 server/web），
+# 首次启动由 MainActivity 从 assets 解压安装。所以：
+#
+#   **正常情况直接装 APK 就能用，不需要本脚本。**
+#
+# 本脚本只在外置兜底场景用：APK 没内置层（老包），或想单独换层而不重打 APK。
+# 那种情况下 layer2/layer3 外置在 /storage/emulated/0/Zcode/，
+# 由 zboot.sh 从工作区读取。
 #
 # 用法：
 #   sh .zbox-build/make-dist.sh [输出目录]
@@ -26,6 +30,11 @@ for f in zbox/.build/zbox-debug-built.apk layer2.tar.gz layer3.tar.gz; do
   [ -f "$ROOT/$f" ] || { echo "缺少 $f，先构建"; exit 1; }
 done
 echo "  APK / layer2 / layer3 齐全"
+# 若 APK 已自带层，这份外置包就是冗余的（装了 APK 后 Java 会清掉工作区旧层）。
+# 明确提示，避免「明明打的是完整 APK 却还在折腾外置层」。
+if unzip -l "$ROOT/zbox/.build/zbox-debug-built.apk" 2>/dev/null | grep -q 'assets/layer3.tar.gz'; then
+  echo "  ⚠ 该 APK 已内置 layer2/layer3，装完即可使用；本外置包仅供兜底。"
+fi
 
 echo "=== 1. 产物自检（补丁必须真的在包里）==="
 FAIL=0
@@ -38,8 +47,17 @@ n=$(unzip -p "$ROOT/zbox/.build/zbox-debug-built.apk" assets/zboot.sh 2>/dev/nul
 chk "APK 内 zboot.sh 含 bind /dev/pts" 1 "${n:-0}"
 n=$(tar -xzOf "$ROOT/layer3.tar.gz" opt/zserver/dist/entry-http.js 2>/dev/null | grep -c 'projectStorageHostId = "local"' || true)
 chk "layer3 含本机模式补丁" 1 "${n:-0}"
-n=$(tar -xzOf "$ROOT/layer3.tar.gz" opt/zserver/web/assets/index-BgCLvYYY.js 2>/dev/null | grep -c 'A=!0' || true)
-chk "layer3 含侧边栏补丁" 1 "${n:-0}"
+# 侧边栏补丁判据：原先写死 bundle 文件名（index-BgCLvYYY.js），官方换版后名字一变
+# 就静默失败 —— tar 读不到文件、grep 得 0，这条检查要么恒不过、要么假绿。
+# 改为按通配找所有 index-*.js 再逐个内容匹配，命中数 ≥1 才算过。
+# 用 while read 而不是 for $(...)：后者会按空格拆文件名，且 grep 无匹配时
+# 整个循环不执行（这里虽然会正确判失败，但读起来像是「漏了」而不是「没找到」）。
+PATCH_HITS=$(tar -tzf "$ROOT/layer3.tar.gz" 2>/dev/null \
+  | grep -E 'opt/zserver/web/assets/index-[A-Za-z0-9_-]+\.js$' \
+  | while IFS= read -r f; do
+      tar -xzOf "$ROOT/layer3.tar.gz" "$f" 2>/dev/null | grep -c 'A=!0' || true
+    done | awk '{s+=$1} END {print s+0}')
+chk "layer3 含侧边栏补丁（按通配查找）" 1 "${PATCH_HITS:-0}"
 n=$(tar -xzOf "$ROOT/layer3.tar.gz" opt/zserver/bin/zserver.sh 2>/dev/null | grep -c 'ZCODE_APP_VERSION' || true)
 chk "layer3 含 APP_VERSION" 1 "${n:-0}"
 # 反向判据：bridge 与自带前端已移除，包里绝不能再出现
@@ -60,6 +78,21 @@ else
   n=$(tar -tzf "$ROOT/layer2.tar.gz" 2>/dev/null | grep -c 'opt/zbox/bin/bridge' || true)
   if [ "${n:-0}" != "0" ]; then echo "  ✗ layer2 里仍有 bridge（已废弃）"; FAIL=1
   else echo "  ✓ layer2 不含 bridge"; fi
+fi
+# 瘦身判据（同 repack-layer23.sh）：sourcemap 与 win32/darwin 预编译不该进入
+# 分发物。先列清单确认读得到，再判 0，避免 tar 读坏时假绿。
+LIST=$(tar -tzf "$ROOT/layer3.tar.gz" 2>/dev/null | wc -l)
+if [ "${LIST:-0}" -lt 100 ]; then echo "  ✗ 读不出 layer3 清单（假绿风险）"; FAIL=1
+else
+  BLOAT=0
+  for pat in '\.map$' 'node-pty/prebuilds/win32' 'node-pty/prebuilds/darwin' '\.pdb$'; do
+    c=$(tar -tzf "$ROOT/layer3.tar.gz" 2>/dev/null | grep -cE "$pat" || true)
+    [ "${c:-0}" != "0" ] && { echo "  ✗ layer3 仍含应排除项 $pat（$c 个）"; BLOAT=1; }
+  done
+  [ "$BLOAT" = "0" ] && echo "  ✓ layer3 已瘦身（无 sourcemap / 无 win32 预编译）" || FAIL=1
+  # 正向：瘦身不能删掉运行必需项
+  tar -tzf "$ROOT/layer3.tar.gz" 2>/dev/null | grep -q 'node-pty/prebuilds/linux-arm64/pty.node' \
+    || { echo "  ✗ layer3 缺 linux-arm64 原生模块（瘦身删过头）"; FAIL=1; }
 fi
 [ "$FAIL" = "0" ] || { echo "自检失败，中止"; exit 1; }
 

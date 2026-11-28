@@ -47,6 +47,46 @@ public final class ZBoxUtil {
     }
 
     /**
+     * 读取文件开头至多 maxBytes 字节（用于版本戳这类小文件）。
+     *
+     * 与 readTail 相对：版本戳只有十几字节，取尾部没有意义；
+     * 全量读则可能因文件被写坏而吃掉内存，故同样设上限。
+     */
+    public static String readHead(File f, int maxBytes) {
+        if (f == null || !f.isFile() || maxBytes <= 0) return "";
+        try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
+            long len = Math.min(raf.length(), maxBytes);
+            if (len <= 0) return "";
+            byte[] b = new byte[(int) len];
+            raf.readFully(b);
+            return new String(b, StandardCharsets.UTF_8).trim();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /**
+     * 拼出 WebView 缓存的失效判据。
+     *
+     * 为什么需要它：zserver 托管静态资源时对非 index.html 一律返回
+     * `public, max-age=31536000, immutable`（见 layer3 的 entry-http.js），
+     * 只要 URL 不变就永远命中缓存；而这块缓存里同时装着 V8 的 Code Cache
+     * （每个 JS 一个编译产物）。所以「每次启动都 clearCache(true)」等于
+     * 每次冷启动都把 7.4MB 主 bundle 重新解析编译一遍。
+     *
+     * 判据取三个会随换包而变的量：layer3 版本戳、index.html 的长度与 mtime。
+     * 任一变化 → 戳变 → 清缓存；全部不变 → 沿用缓存。
+     * 官方 web 产物是内容哈希命名（index-&lt;hash&gt;.js），bundle 一变文件名就变，
+     * index.html 必然跟着变，所以后两项单独就足以覆盖换包；
+     * 版本戳是附加信号，且它由 root 侧生成、权限不一定对 App 可读，
+     * 因此读不到时不应视为「判据失效」（详见 MainActivity.applyCachePolicy）。
+     */
+    public static String cacheStamp(String layerVer, long indexLen, long indexMtime) {
+        String v = layerVer == null ? "" : layerVer.trim();
+        return v + "|" + indexLen + "|" + indexMtime;
+    }
+
+    /**
      * 解析 zbox.conf 形式的 KEY=VALUE 文本。
      *
      * 规则：跳过空行与 # 注释；不含 '=' 的行忽略；key 与 value 去首尾空白。

@@ -30,8 +30,14 @@ if [ -d "$P/res" ]; then
   aapt2 compile --dir "$P/res" -o "$W/res-compiled"
   RES_ARG=$(ls "$W/res-compiled"/*.flat 2>/dev/null | sed 's|^|-R |' | tr '\n' ' ')
 fi
+# -0 .tar.gz：强制 layer1.tar.gz 在 APK 里保持 STORE（不压缩）。
+# 为什么显式写：assetSize() 用 openFd().getLength() 取长度、copyAsset 走流式，
+# 都依赖「能拿到真实 FD」这个前提 —— 只有未压缩资产才有 FD。当前 .gz 后缀本来
+# 就会被 aapt2 默认跳过压缩，但那是巧合而非契约：哪天换后缀或 aapt2 改策略，
+# 资产会变成 Deflate，openFd 直接抛异常，assetSize 退回把 126MB 整读一遍。
 aapt2 link -o "$W/base.apk" -I "$AJ" \
   --manifest "$P/AndroidManifest.xml" -A "$P/assets" $RES_ARG \
+  -0 .tar.gz \
   --min-sdk-version 26 --target-sdk-version 28
 
 echo "== 单元测试（纯逻辑，失败即中止）=="
