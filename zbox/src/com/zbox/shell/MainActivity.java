@@ -79,6 +79,14 @@ public class MainActivity extends Activity {
         if (intent == null || intent.getData() == null) return;
         String u = intent.getData().toString();
         if (!u.startsWith("zcode://")) return;
+        // 本 intent-filter 是导出的，任何本机 App 都能拉起我们并塞一个 zcode:// URL。
+        // 不校验长度的话，一个几 MB 的 URL 会被塞进 evaluateJavascript 的字符串里
+        // （解码后嵌进 JS 字面量），轻则卡顿、重则把页面脚本搞崩。
+        // 正常的 OAuth 回调只有几百字节，4096 足够宽松。
+        if (u.length() > 4096) {
+            log("忽略超长链接（" + u.length() + " 字节）");
+            return;
+        }
         if (!u.contains("oauth/callback")) {
             // 其余 zcode://（share/import、workspace/open）本壳不支持，忽略
             log("忽略不支持的链接：" + u);
@@ -820,7 +828,10 @@ public class MainActivity extends Activity {
                 } else if (value.contains("ERR:")) {
                     log("OAuth 处理出错：" + value.replace("\"", ""));
                     pendingOAuthCallback = null; oauthRetries = 0;
-                } else if (oauthRetries < 8) {
+                } else if (oauthRetries < 25) {
+                    // 8×400ms=3.2s 不够：冷启动（尤其首装解压后）React 要等
+                    // server-info / setting 拉完才挂载 useEffect，实测可到 8~10s。
+                    // 放宽到 25×400ms=10s，仍失败才报「钩子未就绪」。
                     oauthRetries++;
                     ui.postDelayed(MainActivity.this::deliverPendingOAuth, 400);
                 } else {
