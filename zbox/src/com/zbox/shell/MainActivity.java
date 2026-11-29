@@ -89,7 +89,7 @@ public class MainActivity extends Activity {
         handleIntent(intent);
     }
 
-    /** 把系统文件选择结果交回 WebView；用户取消时 parseResult 会返回 null。 */
+    /** 把系统文件选择结果交回 WebView；用户取消时回传 null。 */
     @Override protected void onActivityResult(int requestCode, int resultCode,
                                                android.content.Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
@@ -97,13 +97,49 @@ public class MainActivity extends Activity {
         android.webkit.ValueCallback<android.net.Uri[]> callback = fileChooserCallback;
         fileChooserCallback = null;
         if (callback == null) return;
-        android.net.Uri[] result = null;
-        try {
-            result = android.webkit.WebChromeClient.FileChooserParams.parseResult(resultCode, data);
-        } catch (Exception e) {
-            Log.w(TAG, "解析文件选择结果失败：" + e);
+        callback.onReceiveValue(parseFileChooserResult(resultCode, data));
+    }
+
+    /**
+     * 手动解析文件选择 Intent，**优先 ClipData**。
+     *
+     * 为什么不用 FileChooserParams.parseResult：它先查 getData() 再查 ClipData。
+     * 本机 DocumentsUI 多选返回时 getData() 也非空（指向最后选中项），于是
+     * parseResult 只回传单个 Uri，丢掉 ClipData 里的其余文件 —— 即「多选不回传」。
+     *
+     * 规则：
+     *   - ClipData 有 item → 多选，逐个取 Uri（顺序保持用户选择顺序）；
+     *   - 否则 getData() 非空 → 单选；
+     *   - resultCode != RESULT_OK 或两者都空 → null（取消）。
+     */
+    private android.net.Uri[] parseFileChooserResult(int resultCode, android.content.Intent data) {
+        if (resultCode != RESULT_OK || data == null) {
+            log("附件选择取消（resultCode=" + resultCode + "）");
+            return null;
         }
-        callback.onReceiveValue(result);
+        try {
+            android.content.ClipData clip = data.getClipData();
+            if (clip != null && clip.getItemCount() > 0) {
+                int n = clip.getItemCount();
+                android.net.Uri[] out = new android.net.Uri[n];
+                for (int i = 0; i < n; i++) {
+                    out[i] = clip.getItemAt(i).getUri();
+                }
+                log("附件多选回传 " + n + " 个文件");
+                return out;
+            }
+            android.net.Uri single = data.getData();
+            if (single != null) {
+                log("附件单选回传 1 个文件");
+                return new android.net.Uri[]{single};
+            }
+            log("附件选择返回为空（无 data/ClipData）");
+            return null;
+        } catch (Exception e) {
+            Log.w(TAG, "解析附件结果失败：" + e);
+            log("附件结果解析失败：" + e);
+            return null;
+        }
     }
 
     /** 取消待处理的文件选择，确保 WebView 不一直持有回调。 */
