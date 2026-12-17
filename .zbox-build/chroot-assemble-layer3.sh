@@ -18,6 +18,18 @@ chroot "$R" /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/b
   mkdir -p /srvstage/server/web
   cp -r /src/ZCode-main/packages/web/dist/. /srvstage/server/web/
 
+  echo "=== 1.5 打补丁（全部固化在 .zbox-build 下，不再手工改产物）==="
+  # 顺序：先给 web bundle 打前端补丁，再给 server 产物打后端补丁。
+  # 两者都幂等；任一锚点找不到都会非零退出，避免产出「看起来成功但缺补丁」的层。
+  python3 /src/ZCode-main/.zbox-build/web-frontend-patch.py /srvstage/server/web
+  python3 /src/ZCode-main/.zbox-build/web-oauth-hook-patch.py \
+    "$(ls /srvstage/server/web/assets/index-*.js | head -1)"
+  python3 /src/ZCode-main/.zbox-build/oauth-proxy-patch.py /srvstage/server/dist/entry-http.js
+  # 本机模式补丁：projectStorageHostId 收敛为 "local" 等 4 处，缺了会「草稿会话
+  # 创建失败」「无法获取系统信息 / 无子目录」「归档静默失效」。脚本接受 rootfs
+  # 路径，这里传 /（正在装配的树就是 /srvstage）。
+  sh /src/ZCode-main/.zbox-build/zserver-local-host-patch.sh /srvstage
+
   echo "=== 2. package.json + 官方依赖安装 ==="
   cat > /srvstage/server/package.json <<"EOF"
 {
@@ -51,31 +63,11 @@ EOF
   done
 
   echo "=== 4. 启动脚本 ==="
-  cat > bin/zserver.sh <<"EOF"
-#!/bin/sh
-export PORT=3030
-export ZCODE_SERVER_HOST=127.0.0.1
-export ZCODE_WEB_STATIC_ROOT=/opt/zserver/web
-export ZCODE_AGENT_SERVER_COMMAND=/opt/zbox/node/bin/node
-# 注意：本行位于外层 chroot sh -c '...' 的单引号内，内层若再写单引号会被
-# 宿主机 shell 直接剥掉，产物里变成 ARGS_JSON=[/opt/...,app-server,--stdio]
-# （非法 JSON，agent 起不来）。改用转义双引号：外层单引号内 \" 是字面量，
-# 写入文件后由 /bin/sh 解析得到合法 JSON。已用最小复现验证。
-export ZCODE_AGENT_SERVER_ARGS_JSON="[\"/opt/zbox/runtime/zcode.cjs\",\"app-server\",\"--stdio\"]"
-export ZCODE_DATA_BASE_DIR=/root/.zcode
-export ZCODE_STORAGE_DIR=/root/.zcode/storage
-export ZCODE_LOG_DIR=/root/.zcode/log
-# 凭据是 enc:v2:env: 加密格式，缺这一行 agent 无法解密凭据 → provider registry
-# 为空 → 所有 turn 以 prompt_failed 结束（缺失时 server 启动即报 CREDENTIAL_*）
-export ZCODE_CREDENTIAL_SECRET_FILE=/root/.zcode/.zcode/v2/credential-secret
-export HOME=/root
-export LANG=C.UTF-8
-export TERM=xterm-256color
-mkdir -p "$ZCODE_STORAGE_DIR" "$ZCODE_LOG_DIR"
-cd /opt/zserver
-exec /opt/zbox/node/bin/node /opt/zserver/dist/entry-http.js
-EOF
-  chmod +x bin/zserver.sh
+  # 交给脚本生成，避免再漏 ZCODE_SERVER_ID / ZCODE_SERVER_WORKSPACE。
+  # 这两个变量漏了的表现是「选项目列不出文件夹、发消息全挂」，日志里看不出因果。
+  # /srvstage 是当前装配树的根，脚本会写到 /srvstage/opt/zserver/bin/zserver.sh。
+  python3 /src/ZCode-main/.zbox-build/make-zserver-sh.py /srvstage
+
 
   echo "=== 5. 打包 opt/zserver 层 ==="
   mkdir -p /srvstage/opt
