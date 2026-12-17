@@ -30,7 +30,7 @@ on:
 env:
   LAYER1_ASSET_NAME: layer1.tar.gz
   # layer2/layer3 与版本戳所在的 Release（见 .zbox-build/publish-layers.sh）
-  LAYER_TAG: runtime-layers
+  LAYER_TAG: runtime-layers-420
 
 permissions:
   contents: write

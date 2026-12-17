@@ -711,6 +711,22 @@ public class MainActivity extends Activity {
         s.setSupportZoom(false);            // 官方 UI 自带缩放控件，禁用系统双击缩放
         s.setBuiltInZoomControls(false);
         s.setTextZoom(100);                 // 不跟随系统字体缩放，避免布局抖动
+        // 双指捏合缩放必须单独拦：setSupportZoom(false) 只关掉系统缩放控件与双击缩放，
+        // 并不阻止 WebView 处理多点触控的 pinch 手势。实测手指误触两指就会放大，
+        // 且放大后页面无法自动复原，对话区被撑出屏幕外，只能杀掉重进。
+        // 在 WebView 自己的 onTouchEvent 上丢弃 ACTION_POINTER_DOWN/UP：
+        // 第二根手指按下时 WebView 收不到「多点」事件，pinch 判定无从建立。
+        // 返回值透传给 super，不影响单指滚动、点击与长按。
+        web.setOnTouchListener(new View.OnTouchListener() {
+            @Override public boolean onTouch(View v, android.view.MotionEvent e) {
+                int a = e.getActionMasked();
+                if (a == android.view.MotionEvent.ACTION_POINTER_DOWN
+                        || a == android.view.MotionEvent.ACTION_POINTER_UP) {
+                    return true;   // 吞掉，WebView 收不到第二个触点
+                }
+                return false;      // 其余事件照常
+            }
+        });
         // 只加载 127.0.0.1 的官方 UI，不需要 file:// 访问能力。
         s.setAllowFileAccess(false);
         loadedPort = ZSERVER_PORT;
