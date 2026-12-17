@@ -375,12 +375,44 @@ mount_workspace_in_server_ns() {
   echo WS_NS_MOUNT_FAILED
   return 1
 }
+
+# 别名挂载：把手机存储同时挂到 /sdcard 与 /storage/emulated/0。
+#
+# 为什么需要：官方 UI 的「选择文件夹」对话框默认落在 /root（chroot 的 HOME），
+# 用户按 Android 习惯输 /sdcard 或 /storage 时会报「无法打开此目录」——chroot
+# 里这两个路径根本不存在，手机存储只挂在 /workspace。用户不知道要输 /workspace，
+# 于是表现为「内部存储没挂上」。
+#
+# 只做别名，不影响 /workspace 这个既有路径（server 的 ZCODE_SERVER_WORKSPACE
+# 仍指向 /workspace）。
+mount_storage_aliases_in_server_ns() {
+  SPID=$(pgrep -f "entry-http" 2>/dev/null | head -1)
+  [ -n "$SPID" ] || { echo WS_ALIAS_NO_SERVER; return 1; }
+  command -v nsenter >/dev/null 2>&1 || { echo WS_ALIAS_NO_NSENTER; return 1; }
+  OK=0
+  for dst in "$R/sdcard" "$R/storage/emulated/0"; do
+    nsenter -t "$SPID" -m -- mkdir -p "$dst" 2>/dev/null || continue
+    # 已经绑过就跳过（判断依据：能列出内容且与 media 一致，不做深比对）
+    if nsenter -t "$SPID" -m -- sh -c "ls -A $dst 2>/dev/null | head -1" >/dev/null 2>&1 \
+       && [ -n "$(nsenter -t "$SPID" -m -- sh -c "ls -A $dst 2>/dev/null | head -1" 2>/dev/null)" ]; then
+      OK=$((OK+1)); continue
+    fi
+    nsenter -t "$SPID" -m -- umount -l "$dst" 2>/dev/null || true
+    if nsenter -t "$SPID" -m -- mount -o bind /data/media/0 "$dst" 2>>$F/ws-mount.err; then
+      OK=$((OK+1))
+    fi
+  done
+  [ "$OK" -ge 1 ] && { echo WS_ALIAS_OK "$OK"; return 0; }
+  echo WS_ALIAS_FAILED; return 1
+}
 if [ "$ZSERVER_UP" = "1" ]; then
   mount_workspace_in_server_ns
+  mount_storage_aliases_in_server_ns
 elif pgrep -f "entry-http" >/dev/null 2>&1; then
   # 端口还没通但进程在：也先把工作区挂进它的命名空间。
   # 挂载与 server 是否 ready 无关，早挂省得用户看到空工作区。
   mount_workspace_in_server_ns
+  mount_storage_aliases_in_server_ns
 fi
 
 echo BOOT_SCRIPT_DONE
