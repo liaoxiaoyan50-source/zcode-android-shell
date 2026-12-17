@@ -390,9 +390,15 @@ mount_storage_aliases_in_server_ns() {
   [ -n "$SPID" ] || { echo WS_ALIAS_NO_SERVER; return 1; }
   command -v nsenter >/dev/null 2>&1 || { echo WS_ALIAS_NO_NSENTER; return 1; }
   OK=0
-  # /root/sdcard 放最前：chroot 内 HOME 是 /root，选择文件夹对话框默认就落在
-  # 这里，把存储直接挂成 /root/sdcard 用户一眼就能看到，不用记 /workspace。
-  for dst in "$R/root/sdcard" "$R/sdcard" "$R/storage/emulated/0" "$R/storage/emulated"; do
+  # 只挂 /root/sdcard 一个别名。
+  #
+  # 为什么不铺满 /sdcard、/storage/emulated/0：/data 已经整块 bind 进来
+  # （见 mount_android_roots_in_server_ns），/data/media/0 天然可达；同一块
+  # 存储再 bind 四份纯属冗余，还容易让人分不清哪个是真身。
+  #
+  # 保留 /root/sdcard 的理由：chroot 内 HOME 是 /root，选择文件夹对话框默认
+  # 就落在那里，一进去直接能看到 sdcard，不用记 /workspace 或 /data/media/0。
+  for dst in "$R/root/sdcard"; do
     nsenter -t "$SPID" -m -- mkdir -p "$dst" 2>/dev/null || continue
     # 已经绑过就跳过（判断依据：能列出内容且与 media 一致，不做深比对）
     if nsenter -t "$SPID" -m -- sh -c "ls -A $dst 2>/dev/null | head -1" >/dev/null 2>&1 \
