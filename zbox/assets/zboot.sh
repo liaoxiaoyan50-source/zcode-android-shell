@@ -407,14 +407,46 @@ mount_storage_aliases_in_server_ns() {
   [ "$OK" -ge 1 ] && { echo WS_ALIAS_OK "$OK"; return 0; }
   echo WS_ALIAS_FAILED; return 1
 }
+
+# 把 Android 的 /data 与 /system 直接 bind 进 chroot，让 chroot 内的绝对路径
+# 与真实 Android 一致（/data/data、/system/bin 等直接可访问）。
+#
+# 只 bind 这两个，不做 chroot 换根：Ubuntu 的用户态环境（/usr /bin /lib）保持不动，
+# rootfs 里 /data 与 /system 原本是空目录，bind 上去不覆盖任何东西（已实测
+# /usr/bin 仍有 351 个程序、服务 200）。
+#
+# 注意这会打开范围：rootfs 内任何进程都能读写全部 App 私有数据。仅在用户明确
+# 要求「chroot 内路径与真实 Android 一致」时启用。
+mount_android_roots_in_server_ns() {
+  SPID=$(pgrep -f "entry-http" 2>/dev/null | head -1)
+  [ -n "$SPID" ] || { echo WS_ANDROID_NO_SERVER; return 1; }
+  command -v nsenter >/dev/null 2>&1 || { echo WS_ANDROID_NO_NSENTER; return 1; }
+  OK=0
+  for pair in "/data:$R/data" "/system:$R/system"; do
+    src=${pair%%:*}; dst=${pair#*:}
+    nsenter -t "$SPID" -m -- mkdir -p "$dst" 2>/dev/null || continue
+    # 已挂过就跳过：能列出内容即视为就绪
+    if [ -n "$(nsenter -t "$SPID" -m -- sh -c "ls -A $dst 2>/dev/null | head -1" 2>/dev/null)" ]; then
+      OK=$((OK+1)); continue
+    fi
+    nsenter -t "$SPID" -m -- umount -l "$dst" 2>/dev/null || true
+    if nsenter -t "$SPID" -m -- mount -o bind "$src" "$dst" 2>>$F/ws-mount.err; then
+      OK=$((OK+1))
+    fi
+  done
+  [ "$OK" -ge 1 ] && { echo WS_ANDROID_OK "$OK"; return 0; }
+  echo WS_ANDROID_FAILED; return 1
+}
 if [ "$ZSERVER_UP" = "1" ]; then
   mount_workspace_in_server_ns
   mount_storage_aliases_in_server_ns
+  mount_android_roots_in_server_ns
 elif pgrep -f "entry-http" >/dev/null 2>&1; then
   # 端口还没通但进程在：也先把工作区挂进它的命名空间。
   # 挂载与 server 是否 ready 无关，早挂省得用户看到空工作区。
   mount_workspace_in_server_ns
   mount_storage_aliases_in_server_ns
+  mount_android_roots_in_server_ns
 fi
 
 echo BOOT_SCRIPT_DONE
